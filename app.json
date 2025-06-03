@@ -1,0 +1,71 @@
+{
+  "expo": {
+    "name": "skoooola",
+    "slug": "skoooola",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/images/icon.png",
+    "scheme": "skoooola",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "splash": {
+      "image": "./assets/images/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#ffffff"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.skoooola.app",
+      "config": {
+        "usesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/images/adaptive-icon.png",
+        "backgroundColor": "#ffffff"
+      },
+      "package": "com.skoooola.app",
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "data": [
+            {
+              "scheme": "skoooola",
+              "host": "*.supabase.co",
+              "pathPrefix": "/oauth/google"
+            }
+          ],
+          "category": ["BROWSABLE", "DEFAULT"]
+        }
+      ]
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "static",
+      "favicon": "./assets/images/favicon.png"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      [
+        "expo-auth-session"
+      ],
+      "expo-crypto"
+    ],
+    "extra": {
+      "router": {
+        "origin": false
+      },
+      "eas": {
+        "projectId": "your-project-id"
+      },
+      "SUPABASE_URL": "https://tkqasbeqrfzgyefcclpc.supabase.co",
+      "SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRrcWFzYmVxcmZ6Z3llZmNjbHBjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDgzNTI5OTksImV4cCI6MjA2MzkyODk5OX0.JsFimU6Pex4ASR_UmC-er97_a5CbdONf4N3nuNviSng"
+    },
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}
