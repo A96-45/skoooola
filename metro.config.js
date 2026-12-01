@@ -7,7 +7,7 @@ config.resolver.sourceExts = [...config.resolver.sourceExts, 'mjs', 'cjs'];
 config.resolver.extraNodeModules = {
   ...config.resolver.extraNodeModules,
   stream: require.resolve('stream-browserify'),
-  crypto: require.resolve('react-native-crypto'),
+  events: require.resolve('events'),
 };
 
 module.exports = config;

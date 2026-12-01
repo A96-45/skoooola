@@ -1,30 +1,24 @@
-import { useAuth } from '@/context/AuthContext';
 import { Ionicons } from '@expo/vector-icons';
 import { BlurView } from 'expo-blur';
 import { LinearGradient } from 'expo-linear-gradient';
 import React, { useState } from 'react';
 import {
   Animated,
-  Dimensions,
-  SafeAreaView,
   StatusBar,
   StyleSheet,
   Text,
   TouchableWithoutFeedback,
   View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
 import BlockingAuthModal from '../components/BlockingAuthModal';
 
-const { width } = Dimensions.get('window');
-
 const Welcome = () => {
-  const { setActiveRole } = useAuth();
-  const [isLoading, setIsLoading] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [selectedRole, setSelectedRole] = useState<'student' | 'lecturer' | null>(null);
 
-  const scaleStudent = new Animated.Value(1);
-  const scaleLecturer = new Animated.Value(1);
+  const [scaleStudent] = useState(() => new Animated.Value(1));
+  const [scaleLecturer] = useState(() => new Animated.Value(1));
 
   const animatePress = (scale: Animated.Value) => {
     Animated.sequence([
@@ -34,27 +28,20 @@ const Welcome = () => {
   };
 
   const handleStudentSelect = () => {
+    animatePress(scaleStudent);
     setSelectedRole('student');
     setShowAuthModal(true);
   };
 
   const handleLecturerSelect = () => {
+    animatePress(scaleLecturer);
     setSelectedRole('lecturer');
     setShowAuthModal(true);
   };
 
-  if (isLoading) {
-    return (
-      <View style={styles.loadingContainer}>
-        <StatusBar barStyle="light-content" backgroundColor="#000000" />
-        <Text style={styles.loadingText}>Loading...</Text>
-      </View>
-    );
-  }
-
   return (
     <SafeAreaView style={styles.container}>
-      <StatusBar barStyle="light-content" backgroundColor="#000000" />
+      <StatusBar barStyle="light-content" />
 
       {/* Background Glow */}
       <LinearGradient
@@ -128,16 +115,6 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: '#000000',
-  },
-  loadingContainer: {
-    flex: 1,
-    backgroundColor: '#000000',
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  loadingText: {
-    color: 'white',
-    fontSize: 18,
   },
   backgroundGlow: {
     position: 'absolute',

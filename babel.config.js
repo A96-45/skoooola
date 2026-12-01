@@ -7,7 +7,6 @@ module.exports = function (api) {
       ["module-resolver", {
         alias: {
           "stream": "stream-browserify",
-          crypto: "react-native-crypto",
           "@/lib/polyfills": "./lib/polyfills",
           "@": ".",
         },

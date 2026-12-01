@@ -1,307 +1,355 @@
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState } from 'react';
-import { Alert, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { BlurView } from 'expo-blur';
+import React, { useEffect, useState } from 'react';
+import {
+  Alert,
+  Modal,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+} from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useAuth } from '@/context/AuthContext';
+import { useAppTheme } from '@/context/ThemeContext';
+import TopRightAlertsButton from '@/components/ui/TopRightAlertsButton';
+import { changeLocalPassword } from '@/services/LocalDatabase';
 
-const mockLecturer = {
-  name: 'Dr. Jane Doe',
-  email: 'jane.doe@university.edu',
-  department: 'Computer Science',
-  university: 'Skola University',
-  phone: '+1234567890',
-  bio: 'Passionate about teaching and technology. Loves helping students succeed.',
-  avatar: null,
-};
+const LECTURER_PROFILE_KEY = 'skola_lecturer_profile_v1';
 
 export default function LecturerProfilePage() {
-  const [profile, setProfile] = useState(mockLecturer);
+  const { user, signOut } = useAuth();
+  const { theme } = useAppTheme();
+  const profileStorageKey = `${LECTURER_PROFILE_KEY}:${user?.id || 'guest'}`;
+
   const [editMode, setEditMode] = useState(false);
-  const [settings, setSettings] = useState({
-    notifications: true,
-    darkMode: true,
-    emailUpdates: false,
-    showContact: true,
-    autoSync: true,
+  const [profile, setProfile] = useState({
+    name: user?.name || '',
+    email: user?.email || '',
+    department: '',
+    phone: '',
+    bio: '',
   });
 
-  const handleSave = () => {
+  const [pwModal, setPwModal] = useState(false);
+  const [oldPw, setOldPw] = useState('');
+  const [newPw, setNewPw] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+
+  useEffect(() => {
+    AsyncStorage.getItem(profileStorageKey).then((raw) => {
+      const accountProfile = {
+        name: user?.name || '',
+        email: user?.email || '',
+        department: '',
+        phone: '',
+        bio: '',
+      };
+      setProfile(accountProfile);
+      if (!raw) return;
+      try {
+        setProfile({ ...accountProfile, ...JSON.parse(raw) });
+      } catch {
+        // ignore
+      }
+    });
+  }, [profileStorageKey, user?.email, user?.name]);
+
+  const handleSave = async () => {
+    await AsyncStorage.setItem(profileStorageKey, JSON.stringify(profile));
     setEditMode(false);
-    Alert.alert('Profile Updated', 'Your changes have been saved.');
+    Alert.alert('Profile Saved', 'Your lecturer profile has been updated.');
+  };
+
+  const handleChangePassword = async () => {
+    if (!oldPw || newPw.length < 6) {
+      Alert.alert('Invalid Input', 'New password must be at least 6 characters.');
+      return;
+    }
+    if (newPw !== confirmPw) {
+      Alert.alert('Mismatch', 'New passwords do not match.');
+      return;
+    }
+    try {
+      await changeLocalPassword(oldPw, newPw);
+      setPwModal(false);
+      setOldPw('');
+      setNewPw('');
+      setConfirmPw('');
+      Alert.alert('Password Updated', 'Your local account password has been changed.');
+    } catch (error) {
+      Alert.alert('Password Update Failed', error instanceof Error ? error.message : 'Could not change your password.');
+    }
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={[styles.container, { backgroundColor: theme.bg }]}>
+      {theme.isDark && (
+        <BlurView intensity={20} tint="dark" style={StyleSheet.absoluteFill} />
+      )}
+
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+        <View style={{ alignItems: 'flex-end', marginBottom: 4 }}>
+          <TopRightAlertsButton role="lecturer" />
+        </View>
+        {/* Header */}
         <View style={styles.header}>
-          <View style={styles.avatarCircle}>
-            <Ionicons name="person" size={48} color="#00ffd0" />
+          <View style={[styles.avatarCircle, { backgroundColor: theme.surface, borderColor: theme.accent }]}>
+            <Ionicons name="school" size={42} color={theme.accent} />
           </View>
           {editMode ? (
             <TextInput
-              style={styles.nameInput}
+              style={[styles.nameInput, { color: theme.text, backgroundColor: theme.surface, borderColor: theme.border }]}
               value={profile.name}
-              onChangeText={name => setProfile({ ...profile, name })}
+              onChangeText={(name) => setProfile({ ...profile, name })}
               placeholder="Full Name"
-              placeholderTextColor="#9ca3af"
+              placeholderTextColor={theme.muted}
             />
           ) : (
-            <Text style={styles.name}>{profile.name}</Text>
+            <Text style={[styles.name, { color: theme.text }]}>{profile.name}</Text>
           )}
-          <Text style={styles.email}>{profile.email}</Text>
-          <Text style={styles.university}>{profile.university}</Text>
+          <Text style={[styles.subline, { color: theme.subtext }]}>{profile.email}</Text>
+          <View style={[styles.rolePill, { backgroundColor: theme.accent + '20' }]}>
+            <Text style={[styles.rolePillText, { color: theme.accent }]}>
+              Lecturer
+            </Text>
+          </View>
         </View>
 
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>About</Text>
+        {/* About & Contact */}
+        <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
+          <Text style={[styles.sectionTitle, { color: theme.accent }]}>Lecturer Details</Text>
           {editMode ? (
-            <TextInput
-              style={styles.bioInput}
-              value={profile.bio}
-              onChangeText={bio => setProfile({ ...profile, bio })}
-              placeholder="Bio"
-              placeholderTextColor="#9ca3af"
-              multiline
-            />
+            <>
+              <TextInput
+                style={[styles.input, { color: theme.text, backgroundColor: theme.surface, borderColor: theme.border }]}
+                value={profile.bio}
+                onChangeText={(bio) => setProfile({ ...profile, bio })}
+                placeholder="Bio"
+                placeholderTextColor={theme.muted}
+                multiline
+              />
+              <TextInput
+                style={[styles.input, { color: theme.text, backgroundColor: theme.surface, borderColor: theme.border }]}
+                value={profile.phone}
+                onChangeText={(phone) => setProfile({ ...profile, phone })}
+                placeholder="Phone"
+                placeholderTextColor={theme.muted}
+              />
+              <TextInput
+                style={[styles.input, { color: theme.text, backgroundColor: theme.surface, borderColor: theme.border }]}
+                value={profile.department}
+                onChangeText={(department) => setProfile({ ...profile, department })}
+                placeholder="Department"
+                placeholderTextColor={theme.muted}
+              />
+            </>
           ) : (
-            <Text style={styles.bio}>{profile.bio}</Text>
+            <>
+              <Text style={[styles.bodyText, { color: theme.text }]}>{profile.bio}</Text>
+              <Text style={[styles.metaLine, { color: theme.subtext }]}>
+                {profile.phone} · {profile.department}
+              </Text>
+            </>
           )}
-        </View>
 
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Contact</Text>
           {editMode ? (
-            <TextInput
-              style={styles.input}
-              value={profile.phone}
-              onChangeText={phone => setProfile({ ...profile, phone })}
-              placeholder="Phone"
-              placeholderTextColor="#9ca3af"
-            />
-          ) : (
-            <Text style={styles.contact}>{profile.phone}</Text>
-          )}
-          <Text style={styles.contact}>{profile.department}</Text>
-        </View>
-
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Settings</Text>
-          <View style={styles.settingRow}>
-            <Text style={styles.settingLabel}>Push Notifications</Text>
-            <Switch
-              value={settings.notifications}
-              onValueChange={v => setSettings(s => ({ ...s, notifications: v }))}
-              thumbColor={settings.notifications ? '#00ffd0' : '#23232a'}
-              trackColor={{ true: '#00ffd0', false: '#23232a' }}
-            />
-          </View>
-          <View style={styles.settingRow}>
-            <Text style={styles.settingLabel}>Dark Mode</Text>
-            <Switch
-              value={settings.darkMode}
-              onValueChange={v => setSettings(s => ({ ...s, darkMode: v }))}
-              thumbColor={settings.darkMode ? '#00ffd0' : '#23232a'}
-              trackColor={{ true: '#00ffd0', false: '#23232a' }}
-            />
-          </View>
-          <View style={styles.settingRow}>
-            <Text style={styles.settingLabel}>Email Updates</Text>
-            <Switch
-              value={settings.emailUpdates}
-              onValueChange={v => setSettings(s => ({ ...s, emailUpdates: v }))}
-              thumbColor={settings.emailUpdates ? '#00ffd0' : '#23232a'}
-              trackColor={{ true: '#00ffd0', false: '#23232a' }}
-            />
-          </View>
-          <View style={styles.settingRow}>
-            <Text style={styles.settingLabel}>Show Contact Info</Text>
-            <Switch
-              value={settings.showContact}
-              onValueChange={v => setSettings(s => ({ ...s, showContact: v }))}
-              thumbColor={settings.showContact ? '#00ffd0' : '#23232a'}
-              trackColor={{ true: '#00ffd0', false: '#23232a' }}
-            />
-          </View>
-          <View style={styles.settingRow}>
-            <Text style={styles.settingLabel}>Auto Sync</Text>
-            <Switch
-              value={settings.autoSync}
-              onValueChange={v => setSettings(s => ({ ...s, autoSync: v }))}
-              thumbColor={settings.autoSync ? '#00ffd0' : '#23232a'}
-              trackColor={{ true: '#00ffd0', false: '#23232a' }}
-            />
-          </View>
-        </View>
-
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Account</Text>
-          <TouchableOpacity style={styles.accountBtn} onPress={() => Alert.alert('Change Password', 'Password change flow goes here.')}> 
-            <Ionicons name="key-outline" size={18} color="#00ffd0" style={{ marginRight: 8 }} />
-            <Text style={styles.accountBtnText}>Change Password</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.accountBtn} onPress={() => Alert.alert('Logout', 'You have been logged out.')}> 
-            <Ionicons name="log-out-outline" size={18} color="#ff7a7a" style={{ marginRight: 8 }} />
-            <Text style={[styles.accountBtnText, { color: '#ff7a7a' }]}>Logout</Text>
-          </TouchableOpacity>
-        </View>
-
-        <View style={styles.section}>
-          {editMode ? (
-            <TouchableOpacity style={styles.saveBtn} onPress={handleSave}>
-              <Ionicons name="checkmark" size={18} color="#000" style={{ marginRight: 8 }} />
-              <Text style={styles.saveBtnText}>Save Changes</Text>
+            <TouchableOpacity style={[styles.primaryBtn, { backgroundColor: theme.accent }]} onPress={handleSave}>
+              <Text style={[styles.primaryBtnText, { color: theme.accentText }]}>Save Profile</Text>
             </TouchableOpacity>
           ) : (
-            <TouchableOpacity style={styles.editBtn} onPress={() => setEditMode(true)}>
-              <Ionicons name="create-outline" size={18} color="#00ffd0" style={{ marginRight: 8 }} />
-              <Text style={styles.editBtnText}>Edit Profile</Text>
+            <TouchableOpacity
+              style={[styles.outlineBtn, { borderColor: theme.accent }]}
+              onPress={() => setEditMode(true)}
+            >
+              <Ionicons name="pencil" size={16} color={theme.accent} />
+              <Text style={[styles.outlineBtnText, { color: theme.accent }]}>Edit Profile</Text>
             </TouchableOpacity>
           )}
         </View>
+
+        {/* Local-only storage status */}
+        <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
+          <Text style={[styles.sectionTitle, { color: theme.accent }]}>Local Testing</Text>
+          <Text style={[styles.helper, { color: theme.subtext }]}>
+            Accounts and academic data are stored on this device. They are not shared across devices; cloud sync, push delivery, and email summaries are not configured.
+          </Text>
+        </View>
+
+        {/* Account */}
+        <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
+          <Text style={[styles.sectionTitle, { color: theme.accent }]}>Account</Text>
+          <TouchableOpacity
+            style={[styles.accountBtn, { backgroundColor: theme.surface }]}
+            onPress={() => setPwModal(true)}
+          >
+            <Ionicons name="key-outline" size={18} color={theme.accent} />
+            <Text style={[styles.accountBtnText, { color: theme.text }]}>Change Password</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.accountBtn, { backgroundColor: theme.surface, marginBottom: 0 }]}
+            onPress={signOut}
+          >
+            <Ionicons name="log-out-outline" size={18} color="#f87171" />
+            <Text style={[styles.accountBtnText, { color: '#f87171' }]}>Logout</Text>
+          </TouchableOpacity>
+        </View>
+
+        <View style={{ height: 96 }} />
       </ScrollView>
+
+      {/* Change Password Modal */}
+      <Modal visible={pwModal} transparent animationType="fade" onRequestClose={() => setPwModal(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { backgroundColor: theme.card, borderColor: theme.border }]}>
+            <Text style={[styles.sectionTitle, { color: theme.text, marginBottom: 12 }]}>Change Password</Text>
+            <TextInput
+              style={[styles.input, { color: theme.text, backgroundColor: theme.surface, borderColor: theme.border }]}
+              placeholder="Current password"
+              placeholderTextColor={theme.muted}
+              secureTextEntry
+              value={oldPw}
+              onChangeText={setOldPw}
+            />
+            <TextInput
+              style={[styles.input, { color: theme.text, backgroundColor: theme.surface, borderColor: theme.border }]}
+              placeholder="New password (min 6 chars)"
+              placeholderTextColor={theme.muted}
+              secureTextEntry
+              value={newPw}
+              onChangeText={setNewPw}
+            />
+            <TextInput
+              style={[styles.input, { color: theme.text, backgroundColor: theme.surface, borderColor: theme.border }]}
+              placeholder="Confirm new password"
+              placeholderTextColor={theme.muted}
+              secureTextEntry
+              value={confirmPw}
+              onChangeText={setConfirmPw}
+            />
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <TouchableOpacity
+                style={[styles.primaryBtn, { flex: 1, backgroundColor: theme.surface }]}
+                onPress={() => setPwModal(false)}
+              >
+                <Text style={{ color: theme.subtext, fontWeight: '600' }}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.primaryBtn, { flex: 1, backgroundColor: theme.accent }]}
+                onPress={handleChangePassword}
+              >
+                <Text style={[styles.primaryBtnText, { color: theme.accentText }]}>Update</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#18181b',
-  },
-  scrollContent: {
-    padding: 20,
-    paddingBottom: 100,
-  },
-  header: {
-    alignItems: 'center',
-    marginBottom: 24,
-  },
+  container: { flex: 1 },
+  scrollContent: { padding: 16 },
+  header: { alignItems: 'center', marginBottom: 20, paddingTop: 6 },
   avatarCircle: {
-    width: 80,
-    height: 80,
-    borderRadius: 40,
-    backgroundColor: '#23232a',
+    width: 84,
+    height: 84,
+    borderRadius: 42,
+    borderWidth: 2,
+    justifyContent: 'center',
+    alignItems: 'center',
+    marginBottom: 10,
+  },
+  name: { fontSize: 22, fontWeight: '700', marginBottom: 2 },
+  nameInput: {
+    fontSize: 18,
+    fontWeight: '700',
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    width: '80%',
+    textAlign: 'center',
+    marginBottom: 6,
+  },
+  subline: { fontSize: 13, marginBottom: 8 },
+  rolePill: { paddingHorizontal: 12, paddingVertical: 5, borderRadius: 999 },
+  rolePillText: { fontSize: 12, fontWeight: '700' },
+  card: {
+    borderRadius: 18,
+    padding: 16,
+    marginBottom: 14,
+    borderWidth: 1,
+  },
+  sectionTitle: { fontSize: 15, fontWeight: '700', marginBottom: 8 },
+  helper: { fontSize: 12, marginBottom: 10 },
+  themeRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  themeChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: 1.5,
+  },
+  themeDot: { width: 10, height: 10, borderRadius: 5 },
+  themeChipText: { fontSize: 12, fontWeight: '600' },
+  bodyText: { fontSize: 14, lineHeight: 20, marginBottom: 6 },
+  metaLine: { fontSize: 12, marginBottom: 12 },
+  input: {
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 14,
+    marginBottom: 10,
+  },
+  primaryBtn: {
+    borderRadius: 12,
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  primaryBtnText: { fontSize: 14, fontWeight: '700' },
+  outlineBtn: {
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 12,
-  },
-  name: {
-    fontSize: 22,
-    fontWeight: 'bold',
-    color: '#fff',
-    marginBottom: 2,
-  },
-  nameInput: {
-    fontSize: 22,
-    fontWeight: 'bold',
-    color: '#fff',
-    marginBottom: 2,
-    borderBottomWidth: 1,
-    borderColor: '#23232a',
-    width: 200,
-    textAlign: 'center',
-  },
-  email: {
-    color: '#9ca3af',
-    fontSize: 14,
-    marginBottom: 2,
-  },
-  university: {
-    color: '#8b5cf6',
-    fontSize: 14,
-    marginBottom: 2,
-  },
-  section: {
-    backgroundColor: '#23232a',
-    borderRadius: 14,
-    padding: 16,
-    marginBottom: 18,
+    gap: 6,
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: '#2d2d36',
+    paddingVertical: 10,
   },
-  sectionTitle: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    color: '#00ffd0',
-    marginBottom: 8,
-  },
-  bio: {
-    color: '#9ca3af',
-    fontSize: 14,
-    marginBottom: 2,
-  },
-  bioInput: {
-    color: '#fff',
-    fontSize: 14,
-    borderWidth: 1,
-    borderColor: '#23232a',
-    borderRadius: 8,
-    padding: 8,
-    marginBottom: 2,
-    minHeight: 60,
-    textAlignVertical: 'top',
-  },
-  contact: {
-    color: '#9ca3af',
-    fontSize: 14,
-    marginBottom: 2,
-  },
-  input: {
-    color: '#fff',
-    fontSize: 14,
-    borderWidth: 1,
-    borderColor: '#23232a',
-    borderRadius: 8,
-    padding: 8,
-    marginBottom: 8,
-  },
+  outlineBtnText: { fontSize: 14, fontWeight: '700' },
   settingRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 12,
+    paddingVertical: 8,
   },
-  settingLabel: {
-    color: '#fff',
-    fontSize: 14,
-  },
+  settingLabel: { fontSize: 14, fontWeight: '500' },
   accountBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 10,
+    gap: 10,
+    padding: 13,
+    borderRadius: 12,
+    marginBottom: 8,
   },
-  accountBtnText: {
-    color: '#fff',
-    fontSize: 15,
-    fontWeight: 'bold',
+  accountBtnText: { fontSize: 14, fontWeight: '600' },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.8)',
+    justifyContent: 'center',
+    padding: 20,
   },
-  editBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#18181b',
-    borderRadius: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
+  modalCard: {
+    borderRadius: 20,
+    padding: 20,
     borderWidth: 1,
-    borderColor: '#00ffd0',
-    justifyContent: 'center',
-  },
-  editBtnText: {
-    color: '#00ffd0',
-    fontWeight: 'bold',
-    fontSize: 15,
-  },
-  saveBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#00ffd0',
-    borderRadius: 8,
-    paddingHorizontal: 16,
-    paddingVertical: 10,
-    justifyContent: 'center',
-  },
-  saveBtnText: {
-    color: '#000',
-    fontWeight: 'bold',
-    fontSize: 15,
   },
 });

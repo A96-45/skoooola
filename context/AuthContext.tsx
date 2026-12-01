@@ -1,117 +1,88 @@
 import { router } from 'expo-router';
-import * as SecureStore from 'expo-secure-store';
-import * as WebBrowser from 'expo-web-browser';
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { Alert } from 'react-native';
-import { supabase } from '../services/supabaseClient';
+import {
+  clearLocalSession,
+  createLocalAccount,
+  getLocalSession,
+  LocalRole,
+  LocalUser,
+  signInLocalAccount,
+} from '../services/LocalDatabase';
 
-// Initialize WebBrowser for OAuth
-WebBrowser.maybeCompleteAuthSession();
-
-export type Role = 'student' | 'lecturer' | null;
+export type Role = LocalRole | null;
 
 interface AuthContextType {
-  user: any;
+  user: LocalUser | null;
   role: Role;
   loading: boolean;
+  signIn: (email: string, password: string, role: LocalRole) => Promise<void>;
+  signUp: (name: string, email: string, password: string, role: LocalRole) => Promise<void>;
   signOut: () => Promise<void>;
   pin: string | null;
   savePin: (pin: string) => Promise<void>;
   clearPin: () => Promise<void>;
+  setActiveRole: (role: Role) => void;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<any>(null);
+  const [user, setUser] = useState<LocalUser | null>(null);
   const [role, setRole] = useState<Role>(null);
   const [loading, setLoading] = useState(true);
   const [pin, setPin] = useState<string | null>(null);
 
-  const checkUser = async () => {
-    try {
-      const { data: { session } } = await supabase.auth.getSession();
-      setUser(session?.user ?? null);
-      const storedRole = await SecureStore.getItemAsync('userRole');
-      setRole(storedRole as Role);
-      setLoading(false);
-    } catch (error) {
-      console.error('Error checking user:', error);
-      setLoading(false);
-    }
-  };
-
   useEffect(() => {
-    checkUser();
-    
-    const { data: { subscription } } = supabase.auth.onAuthStateChange(async (event, session) => {
-      if (event === 'SIGNED_IN') {
-        setUser(session?.user ?? null);
-        const storedRole = await SecureStore.getItemAsync('userRole');
-        if (storedRole) {
-          setRole(storedRole as Role);
-          if (storedRole === 'student') {
-            router.replace('/student/dashboard');
-          } else if (storedRole === 'lecturer') {
-            router.replace('/(lecturer)/dashboard');
-          }
-        }
-      } else if (event === 'SIGNED_OUT') {
-        setUser(null);
-        setRole(null);
-        router.replace('/welcome');
-      }
-    });
+    getLocalSession()
+      .then((sessionUser) => {
+        setUser(sessionUser);
+        setRole(sessionUser?.role ?? null);
+      })
+      .catch((error) => {
+        console.error('Could not open the local database:', error);
+      })
+      .finally(() => setLoading(false));
+  }, []);
 
-    return () => {
-      subscription.unsubscribe();
-    };
+  const signIn = useCallback(async (email: string, password: string, selectedRole: LocalRole) => {
+    const signedInUser = await signInLocalAccount(email, password, selectedRole);
+    setUser(signedInUser);
+    setRole(signedInUser.role);
+    router.replace(selectedRole === 'student' ? '/student/dashboard' : '/lecturer/dashboard');
+  }, []);
+
+  const signUp = useCallback(async (
+    name: string,
+    email: string,
+    password: string,
+    selectedRole: LocalRole,
+  ) => {
+    const createdUser = await createLocalAccount({ name, email, password, role: selectedRole });
+    setUser(createdUser);
+    setRole(createdUser.role);
+    router.replace(selectedRole === 'student' ? '/student/dashboard' : '/lecturer/dashboard');
   }, []);
 
   const signOut = async () => {
     try {
-      await supabase.auth.signOut();
-      await SecureStore.deleteItemAsync('userRole');
-      await clearPin();
+      await clearLocalSession();
       setUser(null);
       setRole(null);
       router.replace('/welcome');
-    } catch (error: any) {
-      console.error('Error signing out:', error.message);
-      Alert.alert('Error', 'Failed to sign out');
+    } catch (error) {
+      console.error('Error signing out:', error);
+      Alert.alert('Error', 'Failed to sign out. Please try again.');
     }
   };
 
-  const savePin = async (newPin: string) => {
-    try {
-      await SecureStore.setItemAsync('userPin', newPin);
-      setPin(newPin);
-    } catch (error: any) {
-      console.error('Error saving PIN:', error.message);
-      Alert.alert('Error', 'Failed to save PIN');
-    }
-  };
-
-  const clearPin = async () => {
-    try {
-      await SecureStore.deleteItemAsync('userPin');
-      setPin(null);
-    } catch (error: any) {
-      console.error('Error clearing PIN:', error.message);
-      Alert.alert('Error', 'Failed to clear PIN');
-    }
-  };
+  const savePin = async (newPin: string) => setPin(newPin);
+  const clearPin = async () => setPin(null);
 
   return (
-    <AuthContext.Provider value={{
-      user,
-      role,
-      loading,
-      signOut,
-      pin,
-      savePin,
-      clearPin,
-    }}>
+    <AuthContext.Provider
+      value={{ user, role, loading, signIn, signUp, signOut, pin, savePin, clearPin, setActiveRole: setRole }}
+    >
       {children}
     </AuthContext.Provider>
   );

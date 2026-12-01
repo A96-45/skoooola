@@ -6,6 +6,9 @@ import { StatusBar } from 'expo-status-bar';
 import { LogBox } from 'react-native';
 import 'react-native-url-polyfill/auto';
 import { AuthProvider } from '../context/AuthContext';
+import { ApiProvider } from '../context/ApiContext';
+import { ActiveClassProvider } from '../context/ActiveClassContext';
+import { AppThemeProvider, useAppTheme } from '../context/ThemeContext';
 import '../lib/polyfills';
 
 // Ignore specific LogBox warnings
@@ -14,8 +17,27 @@ LogBox.ignoreLogs([
   'Setting a timer for a long period of time',
 ]);
 
+function RootNavigator() {
+  const { theme } = useAppTheme();
+  return (
+    <ThemeProvider value={theme.isDark ? DarkTheme : DefaultTheme}>
+      <Stack
+        screenOptions={{
+          headerShown: false,
+          animation: 'fade',
+        }}
+      >
+        <Stack.Screen name="welcome" options={{ headerShown: false }} />
+        <Stack.Screen name="lecturer" options={{ headerShown: false }} />
+        <Stack.Screen name="student" options={{ headerShown: false }} />
+      </Stack>
+      <StatusBar style={theme.isDark ? 'light' : 'dark'} />
+    </ThemeProvider>
+  );
+}
+
 export default function RootLayout() {
-  const colorScheme = useColorScheme();
+  const _colorScheme = useColorScheme();
   const [loaded] = useFonts({
     SpaceMono: require('../assets/fonts/SpaceMono-Regular.ttf'),
   });
@@ -26,20 +48,14 @@ export default function RootLayout() {
   }
 
   return (
-    <AuthProvider>
-      <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-        <Stack
-          screenOptions={{
-            headerShown: false,
-            animation: 'fade',
-          }}
-        >
-          <Stack.Screen name="welcome" options={{ headerShown: false }} />
-          <Stack.Screen name="(lecturer)" options={{ headerShown: false }} />
-          <Stack.Screen name="student" options={{ headerShown: false }} />
-        </Stack>
-        <StatusBar style="auto" />
-      </ThemeProvider>
-    </AuthProvider>
+    <AppThemeProvider>
+      <AuthProvider>
+        <ApiProvider>
+          <ActiveClassProvider>
+            <RootNavigator />
+          </ActiveClassProvider>
+        </ApiProvider>
+      </AuthProvider>
+    </AppThemeProvider>
   );
 }

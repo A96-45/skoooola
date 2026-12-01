@@ -1,303 +1,702 @@
-import { Badge } from '@/components/ui/badge';
-import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
-import { useNavigation } from '@react-navigation/native';
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
-  ActivityIndicator,
-  Dimensions,
   ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
-  View
+  View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { BlurView } from 'expo-blur';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { useApi } from '../../context/ApiContext';
+import { useAuth } from '../../context/AuthContext';
+import { useAppTheme } from '../../context/ThemeContext';
+import GlobalSearchModal from '../../components/GlobalSearchModal';
+import { FadeInView } from '../../components/ui/AnimatedMotion';
+import LoadingIndicator from '../../components/ui/LoadingIndicator';
+import type { HomeSummary, LessonStatus } from '../../services/apiClient';
 
-const { width } = Dimensions.get('window');
-const LOCAL_STORAGE_KEY = 'STUDENT_TIMETABLE';
-const PLANNER_STORAGE_KEY = 'STUDENT_PLANNER_DATA';
+// ── Helpers ──
 
-const scheduleTabs = ['Today', 'Tomorrow', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
-const defaultSchedule = [
-  { text: 'Introduction to Algorithms', time: '09:00 - 10:30', status: 'upcoming', location: 'Room 205' },
-  { text: 'Database Management', time: '11:00 - 12:30', status: 'urgent', location: 'Computer Lab' },
-  { text: 'Web Development', time: '14:00 - 15:30', status: 'upcoming', location: 'Room 301' },
-];
-const defaultAssignments = [
-  { id: '1', title: 'Cloud Architecture Design', subject: 'Cloud Computing', deadline: '2025-08-02', status: 'upcoming', progress: 65 },
-  { id: '2', title: 'Network Security Analysis', subject: 'Cybersecurity', deadline: '2025-02-11', status: 'urgent', progress: 30 },
-  { id: '3', title: 'Database Optimization', subject: 'Database Management', deadline: '2025-02-13', status: 'important', progress: 80 },
-];
-const defaultPlanner = [
-  { id: '1', title: 'Study for Algorithms', description: 'Review chapters 1-3', date: '2025-02-10', time: '18:00', type: 'study', completed: false },
-  { id: '2', title: 'Assignment: Cloud Design', description: 'Complete assignment 1', date: '2025-02-11', time: '20:00', type: 'assignment', completed: false },
-  { id: '3', title: 'Exam: Databases', description: 'Final exam', date: '2025-02-13', time: '09:00', type: 'exam', completed: false },
-];
-
-const getDeadlineStatus = (deadline: string) => {
-  const now = new Date();
-  const deadlineDate = new Date(deadline);
-  const hoursUntilDeadline = (deadlineDate.getTime() - now.getTime()) / (1000 * 60 * 60);
-  if (hoursUntilDeadline <= 24) return 'urgent';
-  if (hoursUntilDeadline <= 72) return 'important';
-  return 'upcoming';
+const statusColor: Record<LessonStatus, string> = {
+  online: '#60a5fa',
+  physical: '#4ade80',
+  no_class: '#f87171',
+  not_confirmed: '#facc15',
 };
-const getRemainingTime = (deadline: string) => {
-  const now = new Date();
-  const deadlineDate = new Date(deadline);
-  const hoursUntilDeadline = (deadlineDate.getTime() - now.getTime()) / (1000 * 60 * 60);
-  if (hoursUntilDeadline <= 24) {
-    const hours = Math.floor(hoursUntilDeadline);
-    return `${hours} hour${hours !== 1 ? 's' : ''} left`;
+
+const statusLabel: Record<LessonStatus, string> = {
+  online: 'ONLINE',
+  physical: 'PHYSICAL',
+  no_class: 'NO CLASS',
+  not_confirmed: 'NOT CONFIRMED',
+};
+
+const statusIcon: Record<LessonStatus, keyof typeof Ionicons.glyphMap> = {
+  online: 'videocam',
+  physical: 'location',
+  no_class: 'close-circle',
+  not_confirmed: 'help-circle',
+};
+
+function assignmentTimerColor(dueDate: string): string {
+  const h = (new Date(dueDate).getTime() - Date.now()) / 3600000;
+  if (h < 24) return '#f87171';
+  if (h < 72) return '#fb923c';
+  return '#4ade80';
+}
+
+function assessmentTimerColor(date: string | null): string {
+  if (!date) return '#9ca3af';
+  const d = (new Date(date).getTime() - Date.now()) / 86400000;
+  if (d <= 3) return '#f87171';
+  if (d <= 14) return '#fb923c';
+  return '#4ade80';
+}
+
+function timeUntil(isoDate: string): string {
+  const diff = new Date(isoDate).getTime() - Date.now();
+  if (diff < 0) return 'Overdue';
+  const h = Math.floor(diff / 3600000);
+  if (h < 24) return `${h}h left`;
+  const d = Math.floor(h / 24);
+  return `${d}d left`;
+}
+
+function getResultTotal(results: HomeSummary['results']) {
+  let earned = 0;
+  let possible = 0;
+  let included = 0;
+  for (const result of results) {
+    const fraction = result.grade.match(/^\s*(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*$/);
+    const percentage = result.grade.match(/^\s*(\d+(?:\.\d+)?)\s*%\s*$/);
+    const score = fraction
+      ? { earned: Number(fraction[1]), possible: Number(fraction[2]) }
+      : percentage
+      ? { earned: Number(percentage[1]), possible: 100 }
+      : null;
+    if (!score || score.possible <= 0) continue;
+    earned += score.earned;
+    possible += score.possible;
+    included += 1;
   }
-  const days = Math.floor(hoursUntilDeadline / 24);
-  return `${days} day${days !== 1 ? 's' : ''} left`;
-};
-const getStatusColor = (status: string) => {
-  switch (status) {
-    case 'urgent': return '#ff7a7a';
-    case 'important': return '#ffe08a';
-    case 'upcoming': return '#4de1c1';
-    default: return '#b6aaff';
-  }
-};
+  return { earned, possible, included, notIncluded: results.length - included };
+}
 
-const StudentDashboard = () => {
-  const navigation = useNavigation();
-  const [loading, setLoading] = useState(true);
-  const [selectedTab, setSelectedTab] = useState('Today');
-  const [schedule, setSchedule] = useState(defaultSchedule);
-  const [assignments, setAssignments] = useState(defaultAssignments);
-  const [plannerItems, setPlannerItems] = useState(defaultPlanner);
+// ── Component ──
 
-  useEffect(() => {
-    // Simulate async fetch, replace with AsyncStorage if needed
-    setTimeout(() => setLoading(false), 500);
-  }, []);
+export default function StudentDashboard() {
+  const api = useApi();
+  const router = useRouter();
+  const { user } = useAuth();
+  const { theme } = useAppTheme();
+  const [data, setData] = useState<HomeSummary | null>(null);
+  const [showSearch, setShowSearch] = useState(false);
 
-  if (loading) {
+  const loadSummary = useCallback(() => {
+    api.fetchHomeSummary().then(setData);
+  }, [api]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadSummary();
+    }, [loadSummary])
+  );
+
+  if (!data) {
     return (
-      <View style={styles.loadingContainer}>
-        <ActivityIndicator size="large" color="#00ffd0" />
-        <Text style={styles.loadingText}>Loading...</Text>
-      </View>
+      <SafeAreaView style={styles.loadingContainer}>
+        <LoadingIndicator />
+      </SafeAreaView>
     );
   }
 
+  const openAssignments = data.assignments.filter((a) => !a.submitted);
+  const completedCount = data.assignments.filter((a) => a.submitted).length;
+  const urgentAssignment = openAssignments.find(
+    (a) => (new Date(a.dueDate).getTime() - Date.now()) / 3600000 < 24
+  );
+  const upcomingAssessment = data.assessments.find((ex) => {
+    if (!ex.date) return false;
+    const days = (new Date(ex.date).getTime() - Date.now()) / 86400000;
+    return days >= 0 && days <= 7;
+  });
+  const resultTotal = getResultTotal(data.results);
+
   return (
-    <SafeAreaView style={styles.safeArea}>
-      <ScrollView style={styles.scrollView} contentContainerStyle={styles.contentContainer} showsVerticalScrollIndicator={false}>
-        <Text style={styles.header}>Dashboard</Text>
-        <Text style={styles.quote}>
-          "Success is not final, failure is not fatal: it is the courage to continue that counts."
-        </Text>
-        {/* Schedule Section */}
-        <View style={styles.sectionCard}>
-          <View style={styles.sectionHeader}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Ionicons name="time-outline" size={20} color="#00ffd0" />
-              <Text style={styles.sectionTitle}>Schedule</Text>
+    <SafeAreaView style={[styles.container, { backgroundColor: theme.bg }]}>
+      {theme.isDark && (
+        <BlurView intensity={20} tint="dark" style={StyleSheet.absoluteFill} />
+      )}
+
+      <ScrollView
+        contentContainerStyle={styles.scrollContent}
+        showsVerticalScrollIndicator={false}
+      >
+        {/* ── Header: greeting, date, class label, search, planner, alerts ── */}
+        <View style={styles.header}>
+          <View style={styles.headerTop}>
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.greeting, { color: theme.text }]}>
+                {data.greeting}{user?.name ? `, ${user.name}` : ''}
+              </Text>
+              <Text style={[styles.date, { color: theme.subtext }]}>{data.date}</Text>
             </View>
-            <TouchableOpacity style={styles.sectionButton} /* onPress={() => navigation.navigate('Timetable')} */>
-              {/* TODO: Add navigation logic for 'Timetable' screen */}
-              <Text style={styles.sectionButtonText}>Full Schedule</Text>
-              <Ionicons name="calendar" size={16} color="#00ffd0" />
-            </TouchableOpacity>
-          </View>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.tabsScroll} contentContainerStyle={styles.tabsContainer}>
-            {scheduleTabs.map((tab) => (
+            <View style={{ flexDirection: 'row', gap: 8 }}>
               <TouchableOpacity
-                key={tab}
-                style={[styles.tab, selectedTab === tab && styles.tabActive]}
-                onPress={() => setSelectedTab(tab)}
+                style={[styles.alertsBadge, { backgroundColor: theme.surface, borderColor: theme.border }]}
+                onPress={() => setShowSearch(true)}
+                activeOpacity={0.7}
               >
-                <Text style={[styles.tabText, selectedTab === tab && styles.tabTextActive]}>{tab}</Text>
+                <Ionicons name="search-outline" size={20} color={theme.text} />
               </TouchableOpacity>
-            ))}
-          </ScrollView>
-          <Text style={styles.scheduleDate}>{selectedTab}</Text>
-          <View style={styles.scheduleList}>
-            {schedule.length === 0 ? (
-              <View style={styles.emptyState}>
-                <MaterialCommunityIcons name="coffee" size={48} color="#6b7280" style={{ opacity: 0.5 }} />
-                <Text style={styles.emptyStateText}>No classes for this day. Enjoy your free time!</Text>
-              </View>
-            ) : (
-              schedule.map((item, index) => (
-                <TouchableOpacity
-                  key={index}
-                  style={styles.scheduleItem}
-                  activeOpacity={0.85}
-                >
-                  <View style={styles.scheduleItemLeft}>
-                    <Text style={styles.scheduleItemTitle}>{item.text}</Text>
-                    <Text style={styles.scheduleItemTime}><Ionicons name="time-outline" size={14} color="#00ffd0" /> {item.time}  {item.location ? `• ${item.location}` : ''}</Text>
+              <TouchableOpacity
+                style={[styles.alertsBadge, { backgroundColor: theme.surface, borderColor: theme.border }]}
+                onPress={() => router.push('/student/planner' as any)}
+                activeOpacity={0.7}
+              >
+                <Ionicons name="calendar-outline" size={20} color={theme.accent} />
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.alertsBadge, { backgroundColor: theme.surface, borderColor: theme.border }]}
+                onPress={() => router.push('/student/alerts' as any)}
+                activeOpacity={0.7}
+              >
+                <Ionicons name="notifications-outline" size={20} color={theme.text} />
+                {data.alertsCount > 0 && (
+                  <View style={styles.alertsDot}>
+                    <Text style={styles.alertsDotText}>{data.alertsCount}</Text>
                   </View>
-                  <Badge style={{ backgroundColor: 'transparent', borderColor: getStatusColor(item.status), borderWidth: 1 }} textStyle={{ color: getStatusColor(item.status) }}>{item.status === 'urgent' ? 'Soon' : item.status.charAt(0).toUpperCase() + item.status.slice(1)}</Badge>
-                </TouchableOpacity>
-              ))
-            )}
-          </View>
-        </View>
-        {/* Assignments Section */}
-        <View style={styles.sectionCard}>
-          <View style={styles.sectionHeader}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <MaterialCommunityIcons name="book-open-variant" size={20} color="#0062ff" />
-              <Text style={styles.sectionTitle}>Assignments</Text>
+                )}
+              </TouchableOpacity>
             </View>
-            <TouchableOpacity style={[styles.sectionButton, { borderColor: '#0062ff' }]} /* onPress={() => navigation.navigate('Assignments')} */> 
-              {/* TODO: Add navigation logic for 'Assignments' screen */}
-              <Text style={[styles.sectionButtonText, { color: '#0062ff' }]}>All Assignments</Text>
-              <MaterialCommunityIcons name="book-open-variant" size={16} color="#0062ff" />
-            </TouchableOpacity>
           </View>
-          <View style={styles.assignmentsList}>
-            {assignments.length === 0 ? (
-              <View style={styles.emptyState}>
-                <MaterialCommunityIcons name="book-open-variant" size={48} color="#6b7280" style={{ opacity: 0.5 }} />
-                <Text style={styles.emptyStateText}>No assignments due soon.</Text>
+          <TouchableOpacity
+            style={styles.classPill}
+            onPress={() => router.push('/student/units' as any)}
+            activeOpacity={0.75}
+          >
+            <Ionicons name="school-outline" size={13} color="#818cf8" />
+            <Text style={styles.classLabel}>{data.classLabel}</Text>
+          </TouchableOpacity>
+
+          {urgentAssignment && (
+            <TouchableOpacity
+              style={styles.reminderBanner}
+              activeOpacity={0.8}
+              onPress={() =>
+                router.push(`/student/unit/${urgentAssignment.unitId}?tab=assignments` as any)
+              }
+            >
+              <Ionicons name="alarm-outline" size={16} color="#fb923c" />
+              <Text style={styles.reminderBannerText}>
+                Reminder: {urgentAssignment.unitCode} "{urgentAssignment.title}" is due {timeUntil(urgentAssignment.dueDate)} — Tap to open
+              </Text>
+              <Ionicons name="chevron-forward" size={15} color="#fb923c" />
+            </TouchableOpacity>
+          )}
+
+          {upcomingAssessment && upcomingAssessment.date && (
+            <TouchableOpacity
+              style={[styles.reminderBanner, { borderColor: '#818cf840', backgroundColor: '#818cf814' }]}
+              activeOpacity={0.8}
+              onPress={() =>
+                router.push(`/student/unit/${upcomingAssessment.unitId}?tab=assessments` as any)
+              }
+            >
+              <Ionicons name="school-outline" size={16} color="#818cf8" />
+              <Text style={[styles.reminderBannerText, { color: '#c7d2fe' }]}>
+                {upcomingAssessment.unitCode} {upcomingAssessment.type} in {timeUntil(upcomingAssessment.date)} ({upcomingAssessment.venue || 'Venue not set'})
+              </Text>
+              <Ionicons name="chevron-forward" size={15} color="#818cf8" />
+            </TouchableOpacity>
+          )}
+        </View>
+
+        {/* ── Capsule 1: Timetable (Dynamically read from enrolled units & alerts) ── */}
+        <FadeInView delay={60}>
+        <View style={styles.capsule}>
+          <View style={styles.capsuleHeader}>
+            <View style={styles.capsuleTitleRow}>
+              <View style={[styles.capsuleIconWrap, { backgroundColor: '#00ffd018' }]}>
+                <Ionicons name="calendar-outline" size={18} color="#00ffd0" />
               </View>
-            ) : (
-              assignments.map((assignment) => {
-                const deadlineStatus = getDeadlineStatus(assignment.deadline);
-                const remainingTime = getRemainingTime(assignment.deadline);
-                return (
-                  <TouchableOpacity
-                    key={assignment.id}
-                    style={styles.assignmentCard}
-                    activeOpacity={0.85}
+              <Text style={styles.capsuleTitle}>Timetable</Text>
+            </View>
+            <View style={styles.capsuleCountPill}>
+              <Text style={styles.capsuleCountText}>
+                {data.todayLessons.length} classes
+              </Text>
+            </View>
+          </View>
+
+          {data.todayLessons.length === 0 ? (
+            <View style={styles.emptyInner}>
+              <Ionicons name="sunny-outline" size={24} color="#9ca3af" />
+              <Text style={styles.emptyText}>No classes scheduled for today</Text>
+            </View>
+          ) : (
+            data.todayLessons.map((lesson, idx) => (
+              <TouchableOpacity
+                key={lesson.id}
+                style={[
+                  styles.capsuleItem,
+                  idx < data.todayLessons.length - 1 && styles.capsuleItemDivider,
+                ]}
+                activeOpacity={0.75}
+                onPress={() => router.push(`/student/unit/${lesson.unitId}` as any)}
+              >
+                <View style={styles.lessonTop}>
+                  <View
+                    style={[
+                      styles.statusTag,
+                      { backgroundColor: statusColor[lesson.status] + '20' },
+                    ]}
                   >
-                    <View style={styles.assignmentHeader}>
-                      <Text style={styles.assignmentTitle}>{assignment.title}</Text>
-                      <Badge style={{ backgroundColor: 'transparent', borderColor: getStatusColor(deadlineStatus), borderWidth: 1 }} textStyle={{ color: getStatusColor(deadlineStatus) }}>{remainingTime}</Badge>
-                    </View>
-                    <Text style={styles.assignmentSubject}>{assignment.subject}</Text>
-                    {assignment.progress !== undefined && (
-                      <View style={styles.assignmentProgressBarBg}>
-                        <View style={[styles.assignmentProgressBar, { width: `${assignment.progress}%`, backgroundColor: getStatusColor(deadlineStatus) }]} />
-                      </View>
-                    )}
-                  </TouchableOpacity>
-                );
-              })
-            )}
-          </View>
-        </View>
-        {/* Planner Section */}
-        <View style={styles.sectionCard}>
-          <View style={styles.sectionHeader}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <Ionicons name="calendar-outline" size={20} color="#8b5cf6" />
-              <Text style={styles.sectionTitle}>My Planner</Text>
-            </View>
-            <TouchableOpacity style={[styles.sectionButton, { borderColor: '#8b5cf6' }]} /* onPress={() => navigation.navigate('Planner')} */> 
-              {/* TODO: Add navigation logic for 'Planner' screen */}
-              <Text style={[styles.sectionButtonText, { color: '#8b5cf6' }]}>Full Planner</Text>
-              <Ionicons name="calendar-outline" size={16} color="#8b5cf6" />
-            </TouchableOpacity>
-          </View>
-          <View style={styles.plannerList}>
-            {plannerItems.length === 0 ? (
-              <View style={styles.emptyState}>
-                <Ionicons name="calendar-outline" size={48} color="#6b7280" style={{ opacity: 0.5 }} />
-                <Text style={styles.emptyStateText}>No upcoming planner items</Text>
-              </View>
-            ) : (
-              plannerItems.map((item) => (
-                <TouchableOpacity
-                  key={item.id}
-                  style={styles.plannerItem}
-                  activeOpacity={0.85}
-                >
-                  <View style={styles.plannerItemHeader}>
-                    <Text style={styles.plannerItemTitle}>{item.title}</Text>
-                    <Badge style={{ backgroundColor: 'transparent', borderColor: getStatusColor(item.type), borderWidth: 1 }} textStyle={{ color: getStatusColor(item.type) }}>{item.type}</Badge>
+                    <Ionicons
+                      name={statusIcon[lesson.status]}
+                      size={12}
+                      color={statusColor[lesson.status]}
+                    />
+                    <Text
+                      style={[
+                        styles.statusText,
+                        { color: statusColor[lesson.status] },
+                      ]}
+                    >
+                      {statusLabel[lesson.status]}
+                    </Text>
                   </View>
-                  <Text style={styles.plannerItemDesc}>{item.description}</Text>
-                  <Text style={styles.plannerItemTime}><Ionicons name="calendar" size={14} color="#8b5cf6" /> {item.date} <Ionicons name="time-outline" size={14} color="#8b5cf6" /> {item.time}</Text>
+                  <Text style={styles.lessonTime}>{lesson.time}</Text>
+                </View>
+                <Text style={styles.lessonUnit} numberOfLines={1}>
+                  {lesson.unitCode} · {lesson.unitName}
+                </Text>
+                <View style={styles.lessonMeta}>
+                  <Ionicons name="location-outline" size={13} color="#9ca3af" />
+                  <Text style={styles.lessonMetaText}>{lesson.venue}</Text>
+                  <View style={{ flex: 1 }} />
+                  <Ionicons name="chevron-forward" size={14} color="#71717a" />
+                </View>
+              </TouchableOpacity>
+            ))
+          )}
+        </View>
+
+        {/* ── Capsule 2: Assignments ── */}
+        <View style={styles.capsule}>
+          <View style={styles.capsuleHeader}>
+            <View style={styles.capsuleTitleRow}>
+              <View style={[styles.capsuleIconWrap, { backgroundColor: '#60a5fa18' }]}>
+                <MaterialCommunityIcons
+                  name="file-document-edit-outline"
+                  size={18}
+                  color="#60a5fa"
+                />
+              </View>
+              <Text style={styles.capsuleTitle}>Assignments</Text>
+            </View>
+            <View style={styles.capsuleCountPill}>
+              <Text style={styles.capsuleCountText}>
+                {openAssignments.length} open
+              </Text>
+            </View>
+          </View>
+
+          {openAssignments.length === 0 ? (
+            <View style={styles.emptyInner}>
+              <Ionicons name="checkmark-done-circle" size={24} color="#4ade80" />
+              <Text style={styles.emptyText}>All caught up!</Text>
+            </View>
+          ) : (
+            openAssignments.map((a, idx) => {
+              const color = assignmentTimerColor(a.dueDate);
+              return (
+                <TouchableOpacity
+                  key={a.id}
+                  style={[
+                    styles.assignmentRow,
+                    idx < openAssignments.length - 1 && styles.capsuleItemDivider,
+                  ]}
+                  activeOpacity={0.75}
+                  onPress={() =>
+                    router.push(`/student/unit/${a.unitId}?tab=assignments` as any)
+                  }
+                >
+                  <View style={[styles.timerDot, { backgroundColor: color }]} />
+                  <View style={{ flex: 1, marginLeft: 12 }}>
+                    <Text style={styles.assignmentTitle}>{a.title}</Text>
+                    <View style={styles.assignmentMeta}>
+                      <Text style={styles.assignmentUnit}>{a.unitCode}</Text>
+                      <View
+                        style={[
+                          styles.typeBadge,
+                          a.type === 'group' && styles.typeBadgeGroup,
+                        ]}
+                      >
+                        <Text style={styles.typeBadgeText}>
+                          {a.type === 'group' ? 'Group' : 'Individual'}
+                        </Text>
+                      </View>
+                    </View>
+                  </View>
+                  <Text style={[styles.timerText, { color }]}>
+                    {timeUntil(a.dueDate)}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })
+          )}
+
+          {completedCount > 0 && (
+            <View style={styles.completedFooter}>
+              <Ionicons name="checkmark-circle" size={15} color="#4ade80" />
+              <Text style={styles.completedText}>
+                {completedCount} submitted
+              </Text>
+            </View>
+          )}
+        </View>
+
+        {/* ── Capsule 3: Deadlines & Assessments ── */}
+        <View style={styles.capsule}>
+          <View style={styles.capsuleHeader}>
+            <View style={styles.capsuleTitleRow}>
+              <View style={[styles.capsuleIconWrap, { backgroundColor: '#818cf818' }]}>
+                <Ionicons name="school-outline" size={18} color="#818cf8" />
+              </View>
+              <Text style={styles.capsuleTitle}>Deadlines & Assessments</Text>
+            </View>
+            <View style={styles.capsuleCountPill}>
+              <Text style={styles.capsuleCountText}>
+                {data.assessments.length} total
+              </Text>
+            </View>
+          </View>
+
+          {data.assessments.map((a, idx) => {
+            const color = assessmentTimerColor(a.date);
+            return (
+              <TouchableOpacity
+                key={a.id}
+                style={[
+                  styles.assessmentRow,
+                  idx < data.assessments.length - 1 && styles.capsuleItemDivider,
+                ]}
+                activeOpacity={0.75}
+                onPress={() =>
+                  router.push(`/student/unit/${a.unitId}?tab=assessments` as any)
+                }
+              >
+                <View style={[styles.assessmentTypeBadge, { borderColor: color }]}>
+                  <Text style={[styles.assessmentTypeText, { color }]}>
+                    {a.type}
+                  </Text>
+                </View>
+                <View style={{ flex: 1, marginLeft: 12 }}>
+                  <Text style={styles.assessmentUnit}>{a.unitName}</Text>
+                  <Text style={styles.assessmentCode}>{a.unitCode}</Text>
+                </View>
+                {a.date ? (
+                  <View style={styles.assessmentRight}>
+                    <Text style={[styles.assessmentTimer, { color }]}>
+                      {timeUntil(a.date)}
+                    </Text>
+                    <Text style={styles.assessmentVenue}>{a.venue}</Text>
+                  </View>
+                ) : (
+                  <Text style={styles.assessmentNotSet}>Date not set yet</Text>
+                )}
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+
+        {/* ── Capsule 4: Results & Performance ── */}
+        <View style={styles.capsule}>
+          <View style={styles.capsuleHeader}>
+            <View style={styles.capsuleTitleRow}>
+              <View style={[styles.capsuleIconWrap, { backgroundColor: '#4ade8018' }]}>
+                <Ionicons name="ribbon-outline" size={18} color="#4ade80" />
+              </View>
+              <Text style={styles.capsuleTitle}>Results & Grades</Text>
+            </View>
+            <View style={styles.capsuleCountPill}>
+              <Text style={styles.capsuleCountText}>
+                {data.results.length} graded
+              </Text>
+            </View>
+          </View>
+
+          {data.results.length > 0 && (
+            <View style={styles.resultTotalRow}>
+              <View>
+                <Text style={styles.resultTotalLabel}>Your total points</Text>
+                {resultTotal.notIncluded > 0 && (
+                  <Text style={styles.resultTotalNote}>
+                    {resultTotal.notIncluded} result(s) need an earned/possible format to total
+                  </Text>
+                )}
+              </View>
+              <Text style={styles.resultTotalValue}>
+                {resultTotal.included > 0
+                  ? `${resultTotal.earned} / ${resultTotal.possible}`
+                  : '—'}
+              </Text>
+            </View>
+          )}
+
+          {data.results.length === 0 ? (
+            <View style={styles.emptyInner}>
+              <Ionicons name="stats-chart-outline" size={22} color="#9ca3af" />
+              <Text style={styles.emptyText}>No results have been released to you yet</Text>
+            </View>
+          ) : (
+            data.results.map((result, idx, arr) => (
+                <TouchableOpacity
+                  key={`res-${result.id}`}
+                  style={[
+                    styles.assignmentRow,
+                    idx < arr.length - 1 && styles.capsuleItemDivider,
+                  ]}
+                  activeOpacity={0.75}
+                  onPress={() =>
+                    router.push(`/student/unit/${result.unitId}?tab=assignments` as any)
+                  }
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.assignmentTitle}>{result.title}</Text>
+                    <Text style={styles.assignmentUnit}>
+                      {result.unitCode} · {result.type === 'group' ? 'Group Work · shared result' : 'Individual'}
+                    </Text>
+                    {result.feedback && (
+                      <Text style={[styles.assignmentUnit, { color: '#9ca3af', marginTop: 2 }]} numberOfLines={2}>
+                        “{result.feedback}”
+                      </Text>
+                    )}
+                  </View>
+                  <View
+                    style={{
+                      backgroundColor: '#4ade8020',
+                      borderWidth: 1,
+                      borderColor: '#4ade8040',
+                      borderRadius: 12,
+                      paddingHorizontal: 10,
+                      paddingVertical: 6,
+                      marginLeft: 10,
+                    }}
+                  >
+                    <Text style={{ color: '#4ade80', fontWeight: '700', fontSize: 13 }}>
+                      {result.grade}
+                    </Text>
+                  </View>
                 </TouchableOpacity>
               ))
-            )}
-          </View>
+          )}
         </View>
+        </FadeInView>
+
+        <View style={{ height: 84 }} />
       </ScrollView>
+
+      <GlobalSearchModal
+        visible={showSearch}
+        role="student"
+        onClose={() => setShowSearch(false)}
+      />
     </SafeAreaView>
   );
-};
+}
+
+// ── Styles ──
 
 const styles = StyleSheet.create({
-  safeArea: { flex: 1, backgroundColor: '#121212' },
-  loadingContainer: { flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: '#121212' },
-  loadingText: { color: '#00ffd0', marginTop: 10 },
-  scrollView: { flex: 1 },
-  contentContainer: { padding: 16, paddingBottom: 32 },
-  header: { fontSize: 28, fontWeight: 'bold', color: '#fff', marginBottom: 8 },
-  quote: { color: '#9ca3af', fontStyle: 'italic', marginBottom: 24 },
-  sectionCard: {
-    borderRadius: 16,
+  container: { flex: 1, backgroundColor: '#000000' },
+  loadingContainer: {
+    flex: 1,
+    backgroundColor: '#000000',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  scrollContent: { padding: 16 },
+  header: { marginBottom: 20 },
+  headerTop: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+  },
+  greeting: { fontSize: 22, fontWeight: '700', color: '#ffffff' },
+  date: { fontSize: 13, color: '#9ca3af', marginTop: 2 },
+  classPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    backgroundColor: '#818cf815',
+    borderWidth: 1,
+    borderColor: '#818cf830',
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    marginTop: 10,
+    gap: 6,
+  },
+  classLabel: { fontSize: 12, color: '#c7d2fe', fontWeight: '500' },
+  reminderBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#fb923c18',
+    borderWidth: 1,
+    borderColor: '#fb923c40',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    marginTop: 10,
+  },
+  reminderBannerText: { flex: 1, fontSize: 12, color: '#fed7aa', fontWeight: '500' },
+  alertsBadge: {
+    position: 'relative',
+    padding: 8,
     backgroundColor: '#18181b',
-    padding: 16,
-    marginBottom: 24,
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: '#23232a',
-    overflow: 'hidden',
   },
-  sectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
-  sectionTitle: { fontSize: 18, fontWeight: 'bold', color: '#fff', marginLeft: 4 },
-  sectionButton: { flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderColor: '#23232a', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 4, backgroundColor: '#18181b' },
-  sectionButtonText: { color: '#9ca3af', fontSize: 12, fontWeight: 'bold', marginRight: 4 },
-  tabsScroll: { marginBottom: 12 },
-  tabsContainer: { flexDirection: 'row', gap: 8 },
-  tab: { paddingHorizontal: 16, paddingVertical: 8, borderRadius: 8, backgroundColor: '#23232a', marginRight: 8 },
-  tabActive: { backgroundColor: '#00ffd0' },
-  tabText: { color: '#d1d5db', fontSize: 14 },
-  tabTextActive: { color: '#000', fontWeight: 'bold' },
-  scheduleDate: { color: '#9ca3af', fontSize: 13, marginBottom: 8 },
-  scheduleList: { gap: 12 },
-  scheduleItem: {
+  alertsDot: {
+    position: 'absolute',
+    top: 2,
+    right: 2,
+    backgroundColor: '#f87171',
+    borderRadius: 10,
+    minWidth: 17,
+    height: 17,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingHorizontal: 4,
+  },
+  alertsDotText: { color: '#fff', fontSize: 10, fontWeight: '700' },
+
+  capsule: {
+    backgroundColor: '#0c0c0c',
+    borderRadius: 20,
+    padding: 16,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: '#23232a',
+  },
+  capsuleHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 8,
+    marginBottom: 12,
+  },
+  capsuleTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  capsuleIconWrap: {
+    width: 32,
+    height: 32,
+    borderRadius: 10,
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  capsuleTitle: { fontSize: 16, fontWeight: '700', color: '#f3f4f6' },
+  capsuleCountPill: {
     backgroundColor: '#18181b',
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderWidth: 1,
     borderColor: '#23232a',
   },
-  scheduleItemLeft: { flex: 1 },
-  scheduleItemTitle: { fontWeight: 'bold', color: '#fff', fontSize: 16, marginBottom: 2 },
-  scheduleItemTime: { color: '#9ca3af', fontSize: 12, marginBottom: 2 },
-  assignmentsList: { gap: 12 },
-  assignmentCard: {
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 8,
-    backgroundColor: '#18181b',
-    borderColor: '#23232a',
-  },
-  assignmentHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 },
-  assignmentTitle: { fontWeight: 'bold', color: '#fff', fontSize: 16 },
-  assignmentSubject: { color: '#9ca3af', fontSize: 12, marginBottom: 4 },
-  assignmentProgressBarBg: { height: 6, backgroundColor: '#23232a', borderRadius: 3, marginBottom: 4, width: '100%' },
-  assignmentProgressBar: { height: 6, borderRadius: 3 },
-  plannerList: { gap: 12 },
-  plannerItem: {
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 12,
-    marginBottom: 8,
-    backgroundColor: '#18181b',
-    borderColor: '#23232a',
-  },
-  plannerItemHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 },
-  plannerItemTitle: { fontWeight: 'bold', color: '#fff', fontSize: 16 },
-  plannerItemDesc: { color: '#9ca3af', fontSize: 12, marginBottom: 4 },
-  plannerItemTime: { color: '#8b5cf6', fontSize: 12 },
-  emptyState: { alignItems: 'center', justifyContent: 'center', paddingVertical: 24 },
-  emptyStateText: { color: '#6b7280', fontSize: 14, marginTop: 8, textAlign: 'center' },
-});
+  capsuleCountText: { fontSize: 11, fontWeight: '600', color: '#9ca3af' },
+  capsuleItem: { paddingVertical: 10 },
+  capsuleItemDivider: { borderBottomWidth: 1, borderBottomColor: '#1f1f26' },
+  emptyInner: { paddingVertical: 18, alignItems: 'center', gap: 6 },
+  emptyText: { color: '#9ca3af', fontSize: 13 },
 
-export default StudentDashboard;
+  lessonTop: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 6,
+  },
+  statusTag: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    gap: 4,
+  },
+  statusText: { fontSize: 10, fontWeight: '700', letterSpacing: 0.5 },
+  lessonTime: { fontSize: 12, color: '#d1d5db', fontWeight: '500' },
+  lessonUnit: { fontSize: 15, fontWeight: '600', color: '#ffffff', marginBottom: 4 },
+  lessonMeta: { flexDirection: 'row', alignItems: 'center' },
+  lessonMetaText: { fontSize: 12, color: '#9ca3af', marginLeft: 4 },
+  statusBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 7,
+    backgroundColor: '#00ffd010',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  statusBannerText: { fontSize: 11, color: '#00ffd0', flex: 1 },
+
+  assignmentRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 11 },
+  timerDot: { width: 10, height: 10, borderRadius: 5 },
+  assignmentTitle: { fontSize: 14, fontWeight: '600', color: '#ffffff', marginBottom: 4 },
+  assignmentMeta: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  assignmentUnit: { fontSize: 12, color: '#9ca3af' },
+  typeBadge: {
+    backgroundColor: '#1e3a5f',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  typeBadgeGroup: { backgroundColor: '#3b1f5e' },
+  typeBadgeText: { fontSize: 10, color: '#d1d5db', fontWeight: '600' },
+  timerText: { fontSize: 13, fontWeight: '700', marginLeft: 8 },
+  completedFooter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginTop: 8,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: '#1f1f26',
+  },
+  completedText: { fontSize: 12, color: '#4ade80', fontWeight: '500' },
+  resultTotalRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderRadius: 14,
+    backgroundColor: '#4ade8010',
+    padding: 12,
+    marginBottom: 8,
+  },
+  resultTotalLabel: { color: '#d1d5db', fontSize: 13, fontWeight: '600' },
+  resultTotalNote: { color: '#9ca3af', fontSize: 10, marginTop: 3 },
+  resultTotalValue: { color: '#4ade80', fontSize: 16, fontWeight: '800' },
+
+  assessmentRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 11 },
+  assessmentTypeBadge: {
+    borderWidth: 1.5,
+    borderRadius: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    minWidth: 52,
+    alignItems: 'center',
+  },
+  assessmentTypeText: { fontSize: 11, fontWeight: '700' },
+  assessmentUnit: { fontSize: 14, fontWeight: '600', color: '#ffffff' },
+  assessmentCode: { fontSize: 12, color: '#9ca3af', marginTop: 2 },
+  assessmentRight: { alignItems: 'flex-end' },
+  assessmentTimer: { fontSize: 13, fontWeight: '700' },
+  assessmentVenue: { fontSize: 11, color: '#9ca3af', marginTop: 2 },
+  assessmentNotSet: { fontSize: 12, color: '#9ca3af', fontStyle: 'italic' },
+});

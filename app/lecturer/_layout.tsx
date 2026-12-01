@@ -2,11 +2,8 @@ import BottomNavRN from '@/components/lecturer/BottomNavRN';
 import { Stack } from 'expo-router';
 import React from 'react';
 import { View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 export default function LecturerLayout() {
-  const insets = useSafeAreaInsets();
-
   return (
     <View style={{ flex: 1, backgroundColor: '#000' }}>
       <Stack
@@ -23,6 +20,8 @@ export default function LecturerLayout() {
         <Stack.Screen name="profile" />
         <Stack.Screen name="units/[id]" />
         <Stack.Screen name="units/new" />
+        <Stack.Screen name="confirm-class" />
+        <Stack.Screen name="alerts" />
       </Stack>
       <BottomNavRN />
     </View>

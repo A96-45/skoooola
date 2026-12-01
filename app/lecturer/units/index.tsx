@@ -1,360 +1,174 @@
-import type { ScheduleDay } from '@/types/schedule';
-import { Ionicons } from '@expo/vector-icons';
-import * as Clipboard from 'expo-clipboard';
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
-    Alert,
-    Dimensions,
-    Image,
-    ScrollView,
-    StyleSheet,
-    Text,
-    TouchableOpacity,
-    View
+  Alert,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-
-interface Unit {
-  id: string;
-  title: string;
-  code: string;
-  description: string;
-  lecturer: string;
-  students?: number;
-  schedule: ScheduleDay[];
-  university: string;
-  room: string;
-  color?: string;
-  imageUrl?: string;
-  enrollmentId: string;
-}
-
-const fallbackImage = 'https://placehold.co/400x200/18181b/00ffd0?text=Unit';
+import { BlurView } from 'expo-blur';
+import { Ionicons } from '@expo/vector-icons';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { useApi } from '../../../context/ApiContext';
+import TopRightAlertsButton from '../../../components/ui/TopRightAlertsButton';
+import { FadeInView } from '../../../components/ui/AnimatedMotion';
+import LoadingIndicator from '../../../components/ui/LoadingIndicator';
+import type { LecturerInvite, LecturerUnitSummary } from '../../../services/apiClient';
 
 export default function LecturerUnitsScreen() {
-  const [units, setUnits] = useState<Unit[]>([]);
-  const [isCopying, setIsCopying] = useState<string | null>(null);
+  const api = useApi();
+  const router = useRouter();
+  const [units, setUnits] = useState<LecturerUnitSummary[] | null>(null);
+  const [invites, setInvites] = useState<LecturerInvite[]>([]);
 
-  const handleSaveUnit = (unitData: Omit<Unit, 'id' | 'students' | 'color'>) => {
-    const newUnit: Unit = {
-      ...unitData,
-      id: Date.now().toString(),
-      imageUrl: unitData.imageUrl || fallbackImage,
-      color: '#00ffd0',
-      students: 0,
-      lecturer: 'You', // Mark as "You" for the lecturer
-    };
-    setUnits([newUnit, ...units]);
-  };
+  const load = useCallback(async () => {
+    const [uList, iList] = await Promise.all([
+      api.fetchLecturerUnits(),
+      api.fetchLecturerInvites(),
+    ]);
+    setUnits(uList);
+    setInvites(iList);
+  }, [api]);
 
-  const handleCopyEnrollmentId = async (enrollmentId: string) => {
-    setIsCopying(enrollmentId);
-    await Clipboard.setStringAsync(enrollmentId);
-    Alert.alert('Copied!', 'Enrollment code copied to clipboard');
-    setIsCopying(null);
+  useFocusEffect(
+    useCallback(() => {
+      load();
+    }, [load])
+  );
+
+  const handleReviewInvite = (inv: LecturerInvite) => {
+    Alert.alert(
+      `${inv.unitCode} · ${inv.unitTitle}`,
+      `Class: ${inv.className}\nUniversity: ${inv.university}\nInvited by: ${inv.invitedBy}\n\nAccepting adds this unit to Your courses and Home timetable.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Decline',
+          style: 'destructive',
+          onPress: async () => {
+            await api.respondToLecturerInvite(inv.id, false);
+            await load();
+          },
+        },
+        {
+          text: 'Accept Unit',
+          onPress: async () => {
+            await api.respondToLecturerInvite(inv.id, true);
+            await load();
+          },
+        },
+      ]
+    );
   };
 
   return (
     <SafeAreaView style={styles.container}>
-      <View style={styles.header}>
-        <Text style={styles.headerTitle}>My Units</Text>
-      </View>
-      <ScrollView 
-        style={styles.content} 
+      <BlurView intensity={20} tint="dark" style={StyleSheet.absoluteFill} />
+
+      <ScrollView
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
-        {units.length === 0 ? (
-          <View style={styles.emptyState}>
-            <Ionicons name="book-outline" size={64} color="#9ca3af" />
-            <Text style={styles.emptyStateText}>You are not teaching any units yet</Text>
-            <Text style={styles.emptyStateSubtext}>
-              You will appear here when a student invites you to a unit.
+        <View style={[styles.header, { flexDirection: 'row', alignItems: 'center' }]}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.headerTitle}>Your courses</Text>
+            <Text style={styles.headerSub}>
+              Lecturer · One account across universities
+            </Text>
+          </View>
+          <TopRightAlertsButton role="lecturer" />
+        </View>
+
+        {!units ? (
+          <LoadingIndicator style={{ marginTop: 40 }} />
+        ) : units.length === 0 && invites.length === 0 ? (
+          <View style={styles.courseCard}>
+            <Text style={styles.emptyTitle}>No units yet</Text>
+            <Text style={styles.emptySub}>
+              When a Class Rep invites you to a unit, it will appear here for review.
             </Text>
           </View>
         ) : (
-          <View style={styles.grid}>
-            {units.map((unit) => (
-              <View key={unit.id} style={styles.unitCard}>
-                <View style={styles.unitImageWrapper}>
-                  <Image
-                    source={{ uri: unit.imageUrl || fallbackImage }}
-                    style={styles.unitImage}
-                    resizeMode="cover"
-                  />
-                  <View style={styles.unitImageOverlay} />
-                  <TouchableOpacity 
-                    style={styles.enrollmentBadge}
-                    onPress={() => handleCopyEnrollmentId(unit.enrollmentId)}
-                  >
-                    <View style={styles.enrollmentBadgeContent}>
-                      <Text style={styles.enrollmentCode}>{unit.enrollmentId}</Text>
-                      <Ionicons name={isCopying === unit.enrollmentId ? 'checkmark' : 'copy-outline'} size={14} color="#00ffd0" />
-                    </View>
-                  </TouchableOpacity>
-                </View>
-                <View style={styles.unitCardContent}>
-                  <View style={styles.unitCardHeader}>
-                    <View style={[styles.unitIconBg, { backgroundColor: unit.color + '20' }]}> 
-                      <Ionicons name="book" size={20} color={unit.color} />
-                    </View>
-                    <Text style={styles.unitCode}>{unit.code}</Text>
-                    <View style={styles.unitStudents}>
-                      <Ionicons name="people" size={16} color="#9ca3af" />
-                      <Text style={styles.unitStudentsText}>{unit.students || 0} students</Text>
-                    </View>
-                  </View>
-                  <Text style={styles.unitTitle}>{unit.title}</Text>
-                  <Text style={styles.unitDescription}>{unit.description}</Text>
-                  <View style={styles.unitScheduleRow}>
-                    <Ionicons name="time-outline" size={16} color="#9ca3af" />
-                    <Text style={styles.unitScheduleText}>
-                      {unit.schedule.map(s => `${s.day} ${formatTime(s.startTime)}-${formatTime(s.endTime)}`).join(', ')}
-                    </Text>
-                  </View>
-                  <Text style={styles.unitLecturer}>
-                    Instructor: <Text style={{ color: '#00ffd0' }}>You</Text>
+          <>
+            {/* Accepted Units */}
+            {units.map((u) => (
+              <TouchableOpacity
+                key={u.id}
+                style={styles.courseCard}
+                activeOpacity={0.78}
+                onPress={() => router.push(`/lecturer/units/${u.id}` as any)}
+              >
+                <View style={styles.cardTop}>
+                  <Text style={styles.cardTitle}>
+                    {u.code} · {u.title}
                   </Text>
-                  <Text style={styles.unitUniversity}>{unit.university} • {unit.room}</Text>
+                  <Ionicons name="chevron-forward" size={16} color="#9ca3af" />
                 </View>
-              </View>
+                <Text style={styles.cardMeta}>
+                  Accepted · {u.className}
+                </Text>
+                <Text style={styles.cardUni}>{u.university}</Text>
+              </TouchableOpacity>
             ))}
-          </View>
+
+            {/* Pending Unit Invitations */}
+            {invites.map((inv) => (
+              <TouchableOpacity
+                key={inv.id}
+                style={[styles.courseCard, styles.inviteCard]}
+                activeOpacity={0.78}
+                onPress={() => handleReviewInvite(inv)}
+              >
+                <View style={styles.cardTop}>
+                  <Text style={styles.cardTitle}>
+                    {inv.unitCode} · Invitation
+                  </Text>
+                  <Ionicons name="chevron-forward" size={16} color="#fb923c" />
+                </View>
+                <Text style={styles.cardMeta}>
+                  {inv.unitTitle} · {inv.university}
+                </Text>
+                <Text style={styles.inviteHint}>Review before accepting</Text>
+              </TouchableOpacity>
+            ))}
+          </>
         )}
+
+        <View style={{ height: 88 }} />
       </ScrollView>
-      {/* Floating Action Button */}
-      {/*
-      <TouchableOpacity
-        style={styles.fab}
-        onPress={() => setShowModal(true)}
-        activeOpacity={0.8}
-      >
-        <BlurView intensity={100} tint="dark" style={styles.fabBlur}>
-          <View style={styles.fabContent}>
-            <Ionicons name="add" size={24} color="#000000" />
-            <Text style={styles.fabText}>New Unit</Text>
-          </View>
-        </BlurView>
-      </TouchableOpacity>
-      <UnitModal
-        visible={showModal}
-        onClose={() => setShowModal(false)}
-        onSave={handleSaveUnit}
-      />
-      */}
     </SafeAreaView>
   );
 }
 
-const formatTime = (date: Date) => {
-  return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-};
-
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#000000',
-  },
-  header: {
-    padding: 16,
-  },
-  headerTitle: {
-    fontSize: 28,
-    fontWeight: 'bold',
-    color: '#ffffff',
-  },
-  content: {
-    flex: 1,
-  },
-  scrollContent: {
-    padding: 16,
-    paddingBottom: 100, // Extra padding for FAB
-  },
-  emptyState: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    gap: 12,
-    marginTop: '30%',
-  },
-  emptyStateText: {
-    fontSize: 20,
-    fontWeight: 'bold',
-    color: '#ffffff',
-  },
-  emptyStateSubtext: {
-    fontSize: 16,
-    color: '#9ca3af',
-    textAlign: 'center',
-    marginBottom: 20,
-  },
-  grid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 16,
-    justifyContent: 'center',
-  },
-  unitCard: {
+  container: { flex: 1, backgroundColor: '#000000' },
+  scrollContent: { padding: 16 },
+  header: { marginBottom: 18 },
+  headerTitle: { fontSize: 24, fontWeight: '700', color: '#ffffff' },
+  headerSub: { fontSize: 12, color: '#9ca3af', marginTop: 3 },
+  courseCard: {
     backgroundColor: '#0c0c0c',
-    borderRadius: 16,
+    borderRadius: 18,
+    padding: 16,
+    marginBottom: 12,
     borderWidth: 1,
     borderColor: '#23232a',
-    marginBottom: 20,
-    width: Dimensions.get('window').width / 1.1,
-    overflow: 'hidden',
-    shadowColor: '#00ffd0',
-    shadowOpacity: 0.08,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 2,
   },
-  unitImageWrapper: {
-    width: '100%',
-    height: 140,
-    position: 'relative',
-    backgroundColor: '#18181b',
+  inviteCard: {
+    borderColor: '#fb923c40',
   },
-  unitImage: {
-    width: '100%',
-    height: '100%',
-    borderTopLeftRadius: 16,
-    borderTopRightRadius: 16,
-  },
-  unitImageOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(0,0,0,0.25)',
-    borderTopLeftRadius: 16,
-    borderTopRightRadius: 16,
-  },
-  unitCardContent: {
-    padding: 16,
-  },
-  unitCardHeader: {
+  cardTop: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 8,
     justifyContent: 'space-between',
+    marginBottom: 6,
   },
-  unitIconBg: {
-    padding: 8,
-    borderRadius: 10,
-    marginRight: 8,
-    backgroundColor: '#00ffd020',
-  },
-  unitCode: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    color: '#00ffd0',
-    flex: 1,
-  },
-  unitStudents: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  unitStudentsText: {
-    color: '#9ca3af',
-    fontSize: 13,
-    marginLeft: 2,
-  },
-  unitTitle: {
-    fontSize: 18,
-    fontWeight: 'bold',
-    color: '#fff',
-    marginBottom: 4,
-  },
-  unitDescription: {
-    color: '#9ca3af',
-    fontSize: 14,
-    marginBottom: 8,
-  },
-  unitScheduleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 4,
-  },
-  unitScheduleText: {
-    color: '#9ca3af',
-    fontSize: 13,
-    marginLeft: 4,
-  },
-  unitLecturer: {
-    color: '#9ca3af',
-    fontSize: 13,
-    marginBottom: 8,
-  },
-  unitUniversity: {
-    color: '#8b5cf6',
-    fontSize: 13,
-    marginBottom: 8,
-  },
-  fab: {
-    position: 'absolute',
-    bottom: 24,
-    right: 24,
-    overflow: 'hidden',
-    borderRadius: 20,
-    elevation: 5,
-    shadowColor: '#00ffd0',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
-    shadowRadius: 8,
-  },
-  fabBlur: {
-    borderRadius: 20,
-    borderWidth: 1,
-    borderColor: '#ffffff20',
-    backgroundColor: '#00ffd0',
-  },
-  fabContent: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 20,
-    gap: 8,
-  },
-  fabText: {
-    color: '#000000',
-    fontSize: 16,
-    fontWeight: 'bold',
-  },
-  addUnitEmptyButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#18181b',
-    paddingVertical: 12,
-    paddingHorizontal: 20,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#00ffd040',
-    marginTop: 12,
-  },
-  addUnitEmptyButtonText: {
-    color: '#00ffd0',
-    fontSize: 16,
-    fontWeight: '600',
-    marginLeft: 8,
-  },
-  enrollmentBadge: {
-    position: 'absolute',
-    top: 12,
-    right: 12,
-    backgroundColor: 'rgba(0,0,0,0.85)',
-    borderRadius: 8,
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderWidth: 1,
-    borderColor: '#00ffd040',
-  },
-  enrollmentBadgeContent: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  enrollmentCode: {
-    color: '#00ffd0',
-    fontSize: 13,
-    fontWeight: '600',
-    letterSpacing: 1,
-  },
+  cardTitle: { fontSize: 15, fontWeight: '700', color: '#ffffff', flex: 1 },
+  cardMeta: { fontSize: 12, color: '#9ca3af' },
+  cardUni: { fontSize: 12, color: '#818cf8', marginTop: 2 },
+  inviteHint: { fontSize: 12, color: '#fb923c', marginTop: 4, fontWeight: '600' },
+  emptyTitle: { fontSize: 16, fontWeight: '600', color: '#ffffff', marginBottom: 4 },
+  emptySub: { fontSize: 13, color: '#9ca3af', lineHeight: 18 },
 });

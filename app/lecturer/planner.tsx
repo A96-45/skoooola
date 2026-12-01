@@ -1,8 +1,10 @@
 import { Ionicons } from '@expo/vector-icons';
 import DateTimePicker from '@react-native-community/datetimepicker';
-import React, { useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import { Modal, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useFocusEffect } from 'expo-router';
+import { useApi } from '../../context/ApiContext';
 
 interface PlannerEvent {
   id: string;
@@ -13,33 +15,6 @@ interface PlannerEvent {
   type: 'class' | 'meeting' | 'exam' | 'office_hours' | 'personal';
 }
 
-const initialEvents: PlannerEvent[] = [
-  {
-    id: '1',
-    title: 'Faculty Meeting',
-    description: 'Weekly department meeting',
-    date: '2025-05-27',
-    time: '14:00',
-    type: 'meeting',
-  },
-  {
-    id: '2',
-    title: 'Final Exam: Programming',
-    description: 'CS101 Final Examination',
-    date: '2025-05-29',
-    time: '09:00',
-    type: 'exam',
-  },
-  {
-    id: '3',
-    title: 'Student Consultations',
-    description: 'Office hours for project discussion',
-    date: '2025-05-26',
-    time: '15:00',
-    type: 'office_hours',
-  },
-];
-
 const typeColors = {
   class: '#00ffd0',
   meeting: '#8b5cf6',
@@ -49,22 +24,47 @@ const typeColors = {
 };
 
 export default function LecturerPlannerPage() {
-  const [events, setEvents] = useState<PlannerEvent[]>(initialEvents);
+  const api = useApi();
+  const [liveEvents, setLiveEvents] = useState<PlannerEvent[]>([]);
+  const [customEvents, setCustomEvents] = useState<PlannerEvent[]>([]);
   const [modalVisible, setModalVisible] = useState(false);
   const [newEvent, setNewEvent] = useState<Partial<PlannerEvent>>({ type: 'personal' });
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [showTimePicker, setShowTimePicker] = useState(false);
 
+  useFocusEffect(
+    useCallback(() => {
+      api.fetchPlanner().then((items) => {
+        const mapped: PlannerEvent[] = items.map((item) => ({
+          id: item.id,
+          title: item.title,
+          description: item.description,
+          date: item.date,
+          time: item.time,
+          type:
+            item.type === 'exam'
+              ? 'exam'
+              : item.type === 'lesson'
+              ? 'class'
+              : 'office_hours',
+        }));
+        setLiveEvents(mapped);
+      });
+    }, [api])
+  );
+
+  const events = [...liveEvents, ...customEvents];
+
   const handleAddEvent = () => {
     if (!newEvent.title || !newEvent.date || !newEvent.time) return;
-    setEvents([
-      ...events,
+    setCustomEvents((prev) => [
+      ...prev,
       {
         id: Date.now().toString(),
-        title: newEvent.title,
+        title: newEvent.title!,
         description: newEvent.description || '',
-        date: newEvent.date,
-        time: newEvent.time,
+        date: newEvent.date!,
+        time: newEvent.time!,
         type: newEvent.type || 'personal',
       },
     ]);
