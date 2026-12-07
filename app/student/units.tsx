@@ -230,7 +230,7 @@ export default function StudentUnitsScreen() {
                 <Text style={styles.emptySub}>
                   {activeClass.isRep
                     ? 'No units have been added yet.'
-                    : 'No units are available in this class yet.'}
+                    : 'No units are showing for this class. Re-enter its join code below to refresh your enrollment, or ask your Class Rep to restore access.'}
                 </Text>
               </View>
             ) : (
@@ -270,7 +270,7 @@ export default function StudentUnitsScreen() {
             activeOpacity={0.75}
           >
             <Ionicons name="add-circle-outline" size={17} color="#00ffd0" />
-            <Text style={styles.joinClassLinkText}>Join another class</Text>
+            <Text style={styles.joinClassLinkText}>Join or restore a class</Text>
           </TouchableOpacity>
         )}
 

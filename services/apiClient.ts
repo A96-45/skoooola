@@ -83,4 +83,5 @@ export {
   fetchPlanner,
   globalSearch,
   markAlertRead,
+  markAllAlertsRead,
 } from './repositories/AlertPlannerRepository';

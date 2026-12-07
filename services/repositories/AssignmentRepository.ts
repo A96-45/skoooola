@@ -1,11 +1,13 @@
 import * as Crypto from 'expo-crypto';
 import { getDatabase, getLocalSession, withSerializedTransaction } from '../database/LocalDatabase';
 import { enqueueOutbox } from '../sync/SyncQueue';
+import { File } from 'expo-file-system';
 import { fetchCachedMyClassDetails, fetchMyClassDetails } from './ClassRepository';
 import { assertLecturerUnitAccess, assertStudentUnitAccess } from './access';
 import { ensureGroupWorkspace, getCurrentUnitGroup } from './groupMembership';
 import { IS_DEV_TESTING } from '../../config/env';
 import { supabase } from '../supabaseClient';
+import * as Network from 'expo-network';
 import { syncUserNotifications } from '../NotificationSync';
 import type {
   Assignment,
@@ -189,7 +191,7 @@ export async function submitStudentAssignment(
   assignmentId: string,
   note: string,
   files: Array<{ name: string; uri?: string }> = []
-): Promise<'submitted' | 'pending'> {
+): Promise<'submitted' | 'pending' | 'failed'> {
   const db = await getDatabase();
   const currentUser = await getLocalSession();
   if (!currentUser) throw new Error('Sign in before submitting an assignment.');
@@ -294,6 +296,11 @@ export async function submitStudentAssignment(
     await db.runAsync(`UPDATE submissions SET sync_status = 'submitted' WHERE id = ?`, submissionId);
     return 'submitted';
   }
+  const network = await Network.getNetworkStateAsync().catch(() => null);
+  if (network && (network.isConnected === false || network.isInternetReachable === false)) {
+    await queueSubmissionForRetry(db, payload, idempotencyKey, submissionId);
+    return 'pending';
+  }
   try {
     const receipt = await publishAssignmentSubmission(payload);
     await db.runAsync(
@@ -303,15 +310,36 @@ export async function submitStudentAssignment(
         path: `${a.unit_id}/${currentUser.id}/${submissionId}/${index}-${safeFileName(file.name)}`,
       }))), submissionId,
     );
+    await removeLocalSubmissionFiles(files);
     return 'submitted';
   } catch (error) {
     await db.runAsync(`UPDATE submissions SET sync_status = 'pending' WHERE id = ?`, submissionId);
-    await enqueueOutbox(db, {
-      entityType: 'submission', entityId: submissionId, operation: 'submit', idempotencyKey,
-      payload,
-    });
-    return 'pending';
+    await queueSubmissionForRetry(db, payload, idempotencyKey, submissionId);
+    const message = error instanceof Error ? error.message : 'The server did not confirm delivery.';
+    await db.runAsync(
+      `UPDATE sync_outbox SET status = 'failed', last_error = ?, updated_at = ? WHERE idempotency_key = ?`,
+      message.slice(0, 500), new Date().toISOString(), idempotencyKey,
+    );
+    return 'failed';
   }
+}
+
+export async function removeLocalSubmissionFiles(files: Array<{ uri?: string }>): Promise<void> {
+  for (const file of files) {
+    if (!file.uri) continue;
+    try { new File(file.uri).delete(); } catch { /* A retry may already have cleaned this file. */ }
+  }
+}
+
+async function queueSubmissionForRetry(
+  db: Awaited<ReturnType<typeof getDatabase>>,
+  payload: Parameters<typeof publishAssignmentSubmission>[0],
+  idempotencyKey: string,
+  submissionId: string,
+): Promise<void> {
+  await enqueueOutbox(db, {
+    entityType: 'submission', entityId: submissionId, operation: 'submit', idempotencyKey, payload,
+  });
 }
 
 function safeFileName(name: string): string {
@@ -335,7 +363,7 @@ export async function publishAssignmentSubmission(payload: {
   if (!session || session.id !== auth.user.id) throw new Error('Your local and server accounts do not match.');
   await assertStudentUnitAccess(db, payload.unitId);
   const { data: existing, error: existingError } = await supabase
-    .from('class_unit_submissions').select('id, submitted_at, attempt_number, offline_delivery')
+    .from('class_unit_submissions').select('id, submitted_at, attempt_number, offline_delivery, late_submission')
     .eq('idempotency_key', payload.idempotencyKey).maybeSingle();
   if (existingError) throw existingError;
   const files: Array<{ name: string; path: string; size: number }> = [];

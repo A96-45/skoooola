@@ -11,13 +11,26 @@ export async function fetchAlerts(): Promise<AlertItem[]> {
   const currentUser = await getLocalSession();
   if (!currentUser) return [];
   await syncUserNotifications(db, currentUser.id);
+  let activeUnitIds: Set<string> | null = null;
+  if (!IS_DEV_TESTING) {
+    const { data: enrollments, error: enrollmentError } = await supabase
+      .from('class_unit_enrollments')
+      .select('class_unit_id')
+      .eq('user_id', currentUser.id)
+      .is('revoked_at', null);
+    if (!enrollmentError && enrollments) {
+      activeUnitIds = new Set(enrollments.map((row) => row.class_unit_id));
+    }
+  }
   const rows = await db.getAllAsync<any>(
     `SELECT * FROM alerts
      WHERE recipient_user_id = ?
      ORDER BY created_at DESC`,
     currentUser.id
   );
-  return rows.map((r) => ({
+  return rows
+    .filter((r) => !r.unit_id || activeUnitIds === null || activeUnitIds.has(r.unit_id))
+    .map((r) => ({
     id: r.id,
     unitId: r.unit_id || undefined,
     title: r.title,
@@ -25,7 +38,7 @@ export async function fetchAlerts(): Promise<AlertItem[]> {
     createdAt: r.created_at,
     read: !!r.read,
     type: r.type,
-  }));
+    }));
 }
 
 export async function markAlertRead(alertId: string): Promise<void> {
@@ -58,6 +71,24 @@ export async function markAlertRead(alertId: string): Promise<void> {
     } catch {
       // The invitation itself remains actionable even if its notification cannot sync.
     }
+  }
+}
+
+export async function markAllAlertsRead(): Promise<void> {
+  const db = await getDatabase();
+  const currentUser = await getLocalSession();
+  if (!currentUser) return;
+  const readAt = new Date().toISOString();
+  await db.runAsync(
+    `UPDATE alerts SET read = 1 WHERE recipient_user_id = ? AND read = 0`,
+    currentUser.id,
+  );
+  if (!IS_DEV_TESTING) {
+    const { error } = await supabase.from('user_notifications')
+      .update({ read_at: readAt })
+      .eq('recipient_user_id', currentUser.id)
+      .is('read_at', null);
+    if (error) console.warn('Could not sync read notification state:', error.message);
   }
 }
 

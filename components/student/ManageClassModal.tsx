@@ -13,6 +13,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
 import { useApi } from '../../context/ApiContext';
+import { useAuth } from '../../context/AuthContext';
 import type { ClassDetail, LessonHistoryEntry, WeeklyLesson } from '../../services/apiClient';
 
 type ManageTab = 'units' | 'overview' | 'members' | 'history' | 'notices';
@@ -33,7 +34,9 @@ export default function ManageClassModal({
   onRefresh,
 }: ManageClassModalProps) {
   const api = useApi();
+  const { user } = useAuth();
   const [activeTab, setActiveTab] = useState<ManageTab>('units');
+  const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
 
   // Unified One-Popup Add Unit state (Name, Code, Day, Time, Venue, Lecturer Email)
   const [unitCode, setUnitCode] = useState('');
@@ -140,8 +143,24 @@ export default function ManageClassModal({
         text: 'Remove',
         style: 'destructive',
         onPress: async () => {
-          await api.removeClassMember(classDetail.id, memberId);
-          await onRefresh();
+          if (removingMemberId) return;
+          setRemovingMemberId(memberId);
+          try {
+            await api.removeClassMember(classDetail.id, memberId);
+            let refreshed = true;
+            try { await onRefresh(); } catch { refreshed = false; }
+            Alert.alert(
+              'Member removed',
+              `${name} no longer has access to this class or its units.${classDetail.joinCode ? ` They can rejoin with code ${classDetail.joinCode}.` : ''}${refreshed ? '' : ' The roster will refresh next time you open Manage Class.'}`,
+            );
+          } catch (error) {
+            Alert.alert(
+              'Could not remove member',
+              error instanceof Error ? error.message : 'Check your connection and try again.',
+            );
+          } finally {
+            setRemovingMemberId(null);
+          }
         },
       },
     ]);
@@ -358,12 +377,16 @@ export default function ManageClassModal({
                         {m.regNo} · Joined {m.joinedAt}
                       </Text>
                     </View>
-                    {!m.name.includes('(Rep)') && (
+                    {m.userId !== user?.id && !m.name.includes('(Rep)') && (
                       <TouchableOpacity
                         onPress={() => handleRemoveMember(m.id, m.name)}
-                        style={styles.removeBtn}
+                        style={[styles.removeBtn, removingMemberId === m.id && { opacity: 0.5 }]}
+                        disabled={!!removingMemberId}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Remove ${m.name} from class`}
                       >
-                        <Ionicons name="trash-outline" size={16} color="#f87171" />
+                        <Ionicons name="person-remove-outline" size={14} color="#f87171" />
+                        <Text style={styles.removeBtnText}>{removingMemberId === m.id ? 'Removing…' : 'Remove'}</Text>
                       </TouchableOpacity>
                     )}
                   </View>
@@ -564,5 +587,16 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: '#1f1f26',
   },
-  removeBtn: { padding: 8, backgroundColor: '#f8717118', borderRadius: 8 },
+  removeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+    backgroundColor: '#f8717118',
+    borderWidth: 1,
+    borderColor: '#f8717130',
+    borderRadius: 9,
+  },
+  removeBtnText: { color: '#f87171', fontSize: 11, fontWeight: '700' },
 });

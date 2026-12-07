@@ -35,6 +35,10 @@ async function syncUserNotificationsOnce(
   try {
     const { data: authData } = await supabase.auth.getUser();
     if (authData.user?.id !== userId) return;
+    const { error: enrollmentRepairError } = await supabase.rpc('sync_my_class_unit_enrollments');
+    if (enrollmentRepairError) {
+      console.warn('Could not repair active unit enrollments before notification sync:', enrollmentRepairError.message);
+    }
     const { data, error } = await supabase
       .from('user_notifications')
       .select('id, class_unit_id, category, title, body, payload, created_at, read_at')

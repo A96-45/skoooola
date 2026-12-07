@@ -1,4 +1,4 @@
-import { usePathname, useRouter } from 'expo-router';
+import { usePathname, useRouter, type Href } from 'expo-router';
 import React from 'react';
 import FloatingBottomNav, { BottomNavItem } from '../ui/FloatingBottomNav';
 
@@ -12,14 +12,14 @@ const LECTURER_NAV_ITEMS: BottomNavItem[] = [
   {
     label: 'Courses',
     path: '/lecturer/units',
-    icon: 'book-outline',
-    activeIcon: 'book',
+    icon: 'school-outline',
+    activeIcon: 'school',
   },
   {
     label: 'Profile',
     path: '/lecturer/profile',
-    icon: 'person-outline',
-    activeIcon: 'person',
+    icon: 'person-circle-outline',
+    activeIcon: 'person-circle',
   },
 ];
 
@@ -32,11 +32,7 @@ export default function BottomNavRN() {
       items={LECTURER_NAV_ITEMS}
       currentPath={pathname}
       onNavigate={(path) => {
-        if (path === '/lecturer/dashboard') {
-          if (pathname !== path) router.dismissTo('/lecturer/dashboard');
-          return;
-        }
-        if (pathname !== path) router.navigate(path as any);
+        if (pathname !== path) router.replace(path as Href);
       }}
     />
   );

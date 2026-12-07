@@ -1056,9 +1056,18 @@ export async function addLecturerTopic(
     `SELECT COALESCE(MAX(sort_order), -1) AS m FROM topics WHERE unit_id = ?`,
     unitId
   );
+  const topicId = Crypto.randomUUID();
+  const sortOrder = (maxRow?.m ?? -1) + 1;
+  if (!IS_DEV_TESTING) {
+    const { error } = await supabase.from('class_unit_topics').insert({
+      id: topicId, class_unit_id: unitId, title: title.trim(),
+      description: description.trim(), sort_order: sortOrder,
+    });
+    if (error) throw new Error(error.message || 'Could not publish this topic to the class.');
+  }
   await db.runAsync(
     `INSERT INTO topics (id, unit_id, title, description, progress, sort_order) VALUES (?, ?, ?, ?, 'not_started', ?)`,
-    Crypto.randomUUID(), unitId, title.trim(), description.trim(), (maxRow?.m ?? -1) + 1
+    topicId, unitId, title.trim(), description.trim(), sortOrder
   );
 }
 
@@ -1077,6 +1086,18 @@ export async function moveLecturerTopic(
   const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
   if (idx < 0 || swapIdx < 0 || swapIdx >= rows.length) return;
 
+  if (!IS_DEV_TESTING) {
+    const updates = [
+      { id: rows[idx].id, sort_order: swapIdx },
+      { id: rows[swapIdx].id, sort_order: idx },
+    ];
+    for (const update of updates) {
+      const { error } = await supabase.from('class_unit_topics')
+        .update({ sort_order: update.sort_order, updated_at: new Date().toISOString() })
+        .eq('id', update.id).eq('class_unit_id', unitId);
+      if (error) throw new Error(error.message || 'Could not save the topic order.');
+    }
+  }
   await withSerializedTransaction(db, async () => {
     await db.runAsync(`UPDATE topics SET sort_order = ? WHERE id = ?`, swapIdx, rows[idx].id);
     await db.runAsync(`UPDATE topics SET sort_order = ? WHERE id = ?`, idx, rows[swapIdx].id);
@@ -1278,7 +1299,21 @@ export async function setLecturerAssessmentDate(
     unitId, type
   );
   const now = new Date().toISOString();
-  const assessmentId = existing?.id || Crypto.randomUUID();
+  let assessmentId = existing?.id || Crypto.randomUUID();
+  if (!IS_DEV_TESTING) {
+    const { data: remoteAssessment, error } = await supabase
+      .from('class_unit_assessments')
+      .upsert({
+        id: assessmentId, class_unit_id: unitId, assessment_type: type,
+        scheduled_at: date, venue: venue.trim(), updated_at: now,
+      }, { onConflict: 'class_unit_id,assessment_type' })
+      .select('id')
+      .single();
+    if (error || !remoteAssessment) {
+      throw new Error(error?.message || 'Could not publish this assessment schedule.');
+    }
+    assessmentId = remoteAssessment.id;
+  }
   if (existing) {
     await db.runAsync(
       `UPDATE assessments SET date = ?, venue = ?, status = 'upcoming' WHERE id = ?`,

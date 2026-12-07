@@ -15,6 +15,7 @@ import { useAuth } from '../context/AuthContext';
 import { useApi } from '../context/ApiContext';
 import { supabase } from '../services/supabaseClient';
 import * as Notifications from 'expo-notifications';
+import * as Network from 'expo-network';
 import { registerPushNotifications } from '../services/PushNotifications';
 import { flushOutboxToSupabase } from '../services/sync/SupabaseSyncService';
 import StudentNotificationToast from '../components/ui/StudentNotificationToast';
@@ -40,7 +41,15 @@ function RootNavigator() {
   useEffect(() => {
     if (!user?.id) return;
     void registerPushNotifications(user.id).catch(() => undefined);
-    void flushOutboxToSupabase();
+    const flushWhenReachable = async () => {
+      const state = await Network.getNetworkStateAsync().catch(() => null);
+      if (state?.isConnected === false || state?.isInternetReachable === false) return;
+      void flushOutboxToSupabase();
+    };
+    void flushWhenReachable();
+    const networkListener = Network.addNetworkStateListener((state) => {
+      if (state.isConnected && state.isInternetReachable !== false) void flushOutboxToSupabase();
+    });
     const notificationResponse = (response: Notifications.NotificationResponse) => {
       const data = response.notification.request.content.data as Record<string, unknown>;
       const notificationId = typeof data.notificationId === 'string' ? data.notificationId : null;
@@ -66,7 +75,7 @@ function RootNavigator() {
     });
     const appStateListener = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
-        void flushOutboxToSupabase();
+        void flushWhenReachable();
         void registerPushNotifications(user.id, false).catch(() => undefined);
       }
     });
@@ -79,6 +88,7 @@ function RootNavigator() {
       .subscribe();
     return () => {
       appStateListener.remove();
+      networkListener.remove();
       responseSubscription.remove();
       receivedSubscription.remove();
       void supabase.removeChannel(channel);

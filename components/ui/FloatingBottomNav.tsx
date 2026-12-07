@@ -4,6 +4,7 @@ import {
   Platform,
   Pressable,
   StyleSheet,
+  Text,
   useWindowDimensions,
   View,
 } from 'react-native';
@@ -78,21 +79,24 @@ function NavTab({
       accessibilityLabel={item.label}
       accessibilityState={{ selected: active }}
     >
-      <Animated.View
-        style={[
-          styles.tabPill,
-          active && styles.tabPillActive,
-          { transform: [{ scale }] },
-        ]}
-      >
-        <Animated.View style={{ transform: [{ scale: iconScale }] }}>
-          <Ionicons
-            name={active ? item.activeIcon : item.icon}
-            size={23}
-            color={active ? '#ffffff' : 'rgba(255, 255, 255, 0.68)'}
-          />
+      <View style={styles.tabContent}>
+        <Animated.View
+          style={[
+            styles.tabPill,
+            active && styles.tabPillActive,
+            { transform: [{ scale }] },
+          ]}
+        >
+          <Animated.View style={{ transform: [{ scale: iconScale }] }}>
+            <Ionicons
+              name={active ? item.activeIcon : item.icon}
+              size={21}
+              color={active ? '#ffffff' : 'rgba(255, 255, 255, 0.68)'}
+            />
+          </Animated.View>
         </Animated.View>
-      </Animated.View>
+        <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>{item.label}</Text>
+      </View>
     </Pressable>
   );
 }
@@ -132,7 +136,8 @@ export default function FloatingBottomNav({
           {items.map((item) => {
             const active =
               currentPath === item.path ||
-              (item.path.endsWith('/units') && currentPath.includes('/unit'));
+              currentPath.startsWith(`${item.path}/`) ||
+              (item.path === '/student/units' && currentPath.startsWith('/student/unit/'));
             return (
               <NavTab
                 key={item.path}
@@ -168,20 +173,27 @@ const styles = StyleSheet.create({
   innerBar: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingVertical: 6,
+    justifyContent: 'space-around',
+    paddingVertical: 5,
     paddingHorizontal: 7,
     gap: 6,
   },
   tabPressable: {
     flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 54,
   },
+  tabContent: { width: '100%', alignItems: 'center', justifyContent: 'center' },
   tabPill: {
-    height: 46,
+    width: '86%',
+    height: 34,
     borderRadius: 999,
     alignItems: 'center',
     justifyContent: 'center',
   },
+  tabLabel: { color: 'rgba(255,255,255,0.62)', fontSize: 10, fontWeight: '500', marginTop: 1 },
+  tabLabelActive: { color: '#00ffd0', fontWeight: '700' },
   tabPillActive: {
     backgroundColor: 'rgba(255, 255, 255, 0.17)',
     borderWidth: 1,

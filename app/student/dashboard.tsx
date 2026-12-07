@@ -97,6 +97,16 @@ export default function StudentDashboard() {
   const [data, setData] = useState<HomeSummary | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [showSearch, setShowSearch] = useState(false);
+  const [unreadAlertCount, setUnreadAlertCount] = useState(0);
+
+  const refreshUnreadAlertCount = useCallback(async () => {
+    try {
+      const alerts = await api.fetchAlerts();
+      setUnreadAlertCount(alerts.reduce((count, alert) => count + (alert.read ? 0 : 1), 0));
+    } catch {
+      // Keep the last displayed count when the service is temporarily unavailable.
+    }
+  }, [api]);
 
   useEffect(() => {
     if (!user?.id) return;
@@ -106,15 +116,17 @@ export default function StudentDashboard() {
         event: '*', schema: 'public', table: 'user_notifications',
         filter: `recipient_user_id=eq.${user.id}`,
       }, () => {
+        void refreshUnreadAlertCount();
         void api.fetchHomeSummary().then(setData).catch((error) => {
           console.warn('Could not refresh the student dashboard after a notification:', error);
         });
       })
       .subscribe();
     return () => { void supabase.removeChannel(channel); };
-  }, [api, user?.id]);
+  }, [api, refreshUnreadAlertCount, user?.id]);
 
   const loadSummary = useCallback(async (isActive: () => boolean = () => true) => {
+    void refreshUnreadAlertCount();
     setLoadError(null);
     try {
       const cached = await api.fetchCachedHomeSummary();
@@ -139,7 +151,7 @@ export default function StudentDashboard() {
         setLoadError(message);
       }
     }
-  }, [api]);
+  }, [api, refreshUnreadAlertCount]);
 
   useFocusEffect(
     useCallback(() => {
@@ -223,9 +235,9 @@ export default function StudentDashboard() {
                 activeOpacity={0.7}
               >
                 <Ionicons name="notifications-outline" size={20} color={theme.text} />
-                {data.alertsCount > 0 && (
+                {unreadAlertCount > 0 && (
                   <View style={styles.alertsDot}>
-                    <Text style={styles.alertsDotText}>{data.alertsCount}</Text>
+                    <Text style={styles.alertsDotText}>{unreadAlertCount > 99 ? '99+' : unreadAlertCount}</Text>
                   </View>
                 )}
               </TouchableOpacity>

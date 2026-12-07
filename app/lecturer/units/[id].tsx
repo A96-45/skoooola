@@ -656,9 +656,10 @@ export default function LecturerUnitWorkspace() {
                               >
                                 <Ionicons
                                   name={s.released ? 'create-outline' : 'clipboard-outline'}
-                                  size={20}
+                                  size={15}
                                   color="#00d6b2"
                                 />
+                                <Text style={styles.gradeActionButtonText}>{s.released ? 'Edit grade' : 'Grade'}</Text>
                               </TouchableOpacity>
                             </View>
                           );
@@ -1166,12 +1167,19 @@ const styles = StyleSheet.create({
   submissionFileDetails: { flex: 1, minWidth: 0, justifyContent: 'center' },
   submissionGradedText: { color: '#4ade80', fontSize: 10, fontWeight: '600', marginTop: 3 },
   gradeActionButton: {
-    width: 36,
-    height: 36,
-    marginLeft: 4,
+    flexDirection: 'row',
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+    marginLeft: 8,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: '#00d6b240',
+    backgroundColor: '#00d6b210',
     alignItems: 'center',
     justifyContent: 'center',
   },
+  gradeActionButtonText: { color: '#00d6b2', fontSize: 11, fontWeight: '700' },
   rowItem: {
     flexDirection: 'row',
     alignItems: 'center',

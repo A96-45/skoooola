@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ScrollView,
   StyleSheet,
@@ -6,10 +6,10 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useApi } from '../../context/ApiContext';
 import { useAuth } from '../../context/AuthContext';
 import { supabase } from '../../services/supabaseClient';
@@ -34,11 +34,25 @@ export default function AlertsScreen() {
   const api = useApi();
   const router = useRouter();
   const { user } = useAuth();
+  const insets = useSafeAreaInsets();
   const [alerts, setAlerts] = useState<AlertItem[] | null>(null);
+  const [markingAllRead, setMarkingAllRead] = useState(false);
 
-  useEffect(() => {
-    api.fetchAlerts().then(setAlerts);
-  }, []);
+  const refreshAlerts = useCallback(async () => {
+    const latest = await api.fetchAlerts();
+    setAlerts(latest);
+  }, [api]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void refreshAlerts().catch(() => undefined);
+    }, [refreshAlerts]),
+  );
+
+  const unreadCount = useMemo(
+    () => alerts?.reduce((count, alert) => count + (alert.read ? 0 : 1), 0) || 0,
+    [alerts],
+  );
 
   useEffect(() => {
     if (!user?.id) return;
@@ -47,14 +61,18 @@ export default function AlertsScreen() {
       .on('postgres_changes', {
         event: '*', schema: 'public', table: 'user_notifications',
         filter: `recipient_user_id=eq.${user.id}`,
-      }, () => { void api.fetchAlerts().then(setAlerts); })
+      }, () => { void refreshAlerts().catch(() => undefined); })
       .subscribe();
     return () => { void supabase.removeChannel(channel); };
-  }, [api, user?.id]);
+  }, [refreshAlerts, user?.id]);
 
   useEffect(() => {
     const handler = (newAlert: AlertItem) => {
-      setAlerts((prev) => (prev ? [newAlert, ...prev] : [newAlert]));
+      setAlerts((prev) => {
+        const byId = new Map((prev || []).map((item) => [item.id, item]));
+        byId.set(newAlert.id, newAlert);
+        return [...byId.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      });
     };
     realtime.on('alert', handler);
     return () => {
@@ -72,6 +90,19 @@ export default function AlertsScreen() {
     }
   };
 
+  const handleMarkAllRead = async () => {
+    if (markingAllRead || unreadCount === 0) return;
+    setMarkingAllRead(true);
+    try {
+      await api.markAllAlertsRead();
+      setAlerts((previous) => previous?.map((alert) => ({ ...alert, read: true })) || []);
+    } catch (error) {
+      console.warn('Could not mark all alerts as read:', error);
+    } finally {
+      setMarkingAllRead(false);
+    }
+  };
+
   return (
     <SafeAreaView style={styles.container}>
       <BlurView intensity={20} tint="dark" style={StyleSheet.absoluteFill} />
@@ -80,7 +111,22 @@ export default function AlertsScreen() {
         <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
           <Ionicons name="arrow-back" size={22} color="#ffffff" />
         </TouchableOpacity>
-        <Text style={styles.headerTitle}>Alerts</Text>
+        <View style={styles.headerTextWrap}>
+          <Text style={styles.headerTitle}>Alerts</Text>
+          <Text style={styles.headerSubtitle}>
+            {unreadCount === 0 ? 'You’re all caught up' : `${unreadCount} unread`}
+          </Text>
+        </View>
+        {unreadCount > 0 && (
+          <TouchableOpacity
+            onPress={() => void handleMarkAllRead()}
+            disabled={markingAllRead}
+            style={styles.markAllButton}
+            accessibilityRole="button"
+          >
+            <Text style={styles.markAllText}>{markingAllRead ? 'Saving…' : 'Mark all read'}</Text>
+          </TouchableOpacity>
+        )}
       </View>
 
       {!alerts ? (
@@ -89,7 +135,7 @@ export default function AlertsScreen() {
         </View>
       ) : (
         <ScrollView
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.scrollContent, { paddingBottom: Math.max(112, insets.bottom + 96) }]}
           showsVerticalScrollIndicator={false}
         >
           {alerts.length === 0 ? (
@@ -112,18 +158,20 @@ export default function AlertsScreen() {
                     color={a.read ? '#9ca3af' : '#00ffd0'}
                   />
                 </View>
-                <View style={{ flex: 1 }}>
+                <View style={styles.alertContent}>
                   <View style={styles.titleRow}>
-                    <Text style={styles.title}>{a.title}</Text>
+                    <Text style={styles.title} numberOfLines={2}>{a.title}</Text>
                     {!a.read && (
                       <View style={styles.unreadBadge}>
                         <Text style={styles.unreadText}>NEW</Text>
                       </View>
                     )}
                   </View>
-                  <Text style={styles.body}>{a.body}</Text>
+                  {a.body.trim() && !a.title.toLowerCase().endsWith(a.body.trim().toLowerCase()) && (
+                    <Text style={styles.body} numberOfLines={3}>{a.body}</Text>
+                  )}
                   <Text style={styles.time}>
-                    {new Date(a.createdAt).toLocaleString()}
+                    {new Date(a.createdAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}
                   </Text>
                 </View>
               </TouchableOpacity>
@@ -153,6 +201,7 @@ const styles = StyleSheet.create({
     paddingVertical: 12,
     gap: 12,
   },
+  headerTextWrap: { flex: 1, minWidth: 0 },
   backBtn: {
     padding: 6,
     borderRadius: 8,
@@ -163,6 +212,14 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#ffffff',
   },
+  headerSubtitle: { color: '#9ca3af', fontSize: 12, marginTop: 1 },
+  markAllButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: '#00ffd018',
+  },
+  markAllText: { color: '#00ffd0', fontSize: 11, fontWeight: '700' },
   scrollContent: {
     padding: 16,
   },
@@ -180,6 +237,7 @@ const styles = StyleSheet.create({
     fontSize: 14,
   },
   alertCard: {
+    width: '100%',
     flexDirection: 'row',
     alignItems: 'flex-start',
     backgroundColor: '#18181b',
@@ -193,6 +251,7 @@ const styles = StyleSheet.create({
   alertCardUnread: {
     borderColor: '#00ffd040',
   },
+  alertContent: { flex: 1, minWidth: 0 },
   iconWrap: {
     width: 36,
     height: 36,
@@ -202,6 +261,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   titleRow: {
+    width: '100%',
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -212,6 +273,8 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: '#ffffff',
     flex: 1,
+    minWidth: 0,
+    flexShrink: 1,
   },
   unreadBadge: {
     backgroundColor: '#00ffd020',
@@ -229,6 +292,7 @@ const styles = StyleSheet.create({
     fontSize: 13,
     color: '#d1d5db',
     lineHeight: 18,
+    flexShrink: 1,
   },
   time: {
     fontSize: 11,

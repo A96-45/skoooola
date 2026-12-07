@@ -1,5 +1,6 @@
 import { getDatabase } from '../database/LocalDatabase';
-import { publishAssignmentSubmission } from '../repositories/AssignmentRepository';
+import { DeviceEventEmitter } from 'react-native';
+import { publishAssignmentSubmission, removeLocalSubmissionFiles } from '../repositories/AssignmentRepository';
 import { supabase } from '../supabaseClient';
 import { getOutboxItems, markOutboxFailed, markOutboxSynced } from './SyncQueue';
 
@@ -14,7 +15,10 @@ export async function flushOutboxToSupabase(): Promise<{
   failed: number;
 }> {
   if (outboxFlush) return outboxFlush;
-  const activeFlush = flushOutboxOnce().finally(() => { outboxFlush = null; });
+  const activeFlush = flushOutboxOnce().then((result) => {
+    if (result.synced > 0) DeviceEventEmitter.emit('skoola:outbox-sync-complete', result);
+    return result;
+  }).finally(() => { outboxFlush = null; });
   outboxFlush = activeFlush;
   return activeFlush;
 }
@@ -75,6 +79,7 @@ async function flushOutboxOnce(): Promise<{ synced: number; failed: number }> {
           receipt.submittedAt, receipt.attemptNumber, receipt.offlineDelivery ? 1 : 0,
           receipt.lateSubmission ? 1 : 0, payload.submissionId,
         );
+        await removeLocalSubmissionFiles(payload.files);
       } else if (
         item.entity_type === 'grade' && item.operation === 'release' &&
         payload.unitId && payload.submissionId && payload.title && payload.body

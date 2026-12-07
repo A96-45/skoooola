@@ -149,6 +149,7 @@ export type ClassUnit = {
 export type ClassMember = {
   id: string;
   serverId?: string;
+  userId?: string;
   name: string;
   regNo: string;
   joinedAt: string;

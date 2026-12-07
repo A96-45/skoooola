@@ -260,7 +260,7 @@ async function cacheServerClassUnits(
   const memberServerIdToUser = new Map(
     (membersResult.data || []).map((member) => [member.id, member.user_id]),
   );
-  const [lessonsResult, enrollmentsResult, exclusionsResult, lecturerNamesResult, unitAnnouncementsResult, resourcesResult] = unitIds.length
+  const [lessonsResult, enrollmentsResult, exclusionsResult, lecturerNamesResult, unitAnnouncementsResult, resourcesResult, topicsResult, assessmentsResult] = unitIds.length
     ? await Promise.all([
         supabase
           .from('class_unit_lessons')
@@ -288,8 +288,19 @@ async function cacheServerClassUnits(
           .in('class_unit_id', unitIds)
           .is('archived_at', null)
           .order('uploaded_at', { ascending: false }),
+        supabase
+          .from('class_unit_topics')
+          .select('id, class_unit_id, title, description, sort_order')
+          .in('class_unit_id', unitIds)
+          .order('sort_order', { ascending: true }),
+        supabase
+          .from('class_unit_assessments')
+          .select('id, class_unit_id, assessment_type, scheduled_at, venue')
+          .in('class_unit_id', unitIds),
       ])
     : [
+        { data: [], error: null },
+        { data: [], error: null },
         { data: [], error: null },
         { data: [], error: null },
         { data: [], error: null },
@@ -307,9 +318,56 @@ async function cacheServerClassUnits(
     enrollmentsResult.error ||
     exclusionsResult.error ||
     unitAnnouncementsResult.error ||
+    topicsResult.error ||
+    assessmentsResult.error ||
     (resourcesResult.error && !resourceSchemaUnavailable)
   ) {
     throw new Error('Could not load class unit details from the server.');
+  }
+
+  const syncedTopics = [...(topicsResult.data || [])];
+  const syncedAssessments = [...(assessmentsResult.data || [])];
+  const localRole = await db.getFirstAsync<{ role: string }>(
+    `SELECT u.role FROM app_session s JOIN users u ON u.id = s.user_id WHERE s.id = 1`,
+  );
+  if (!IS_DEV_TESTING && localRole?.role === 'lecturer') {
+    // One-time bridge for topics/schedules authored before these records had a
+    // server table. Only bootstrap a unit if the server has no records yet.
+    for (const unit of parsedUnits) {
+      if (!syncedTopics.some((topic) => topic.class_unit_id === unit.id)) {
+        const legacyTopics = await db.getAllAsync<any>(
+          `SELECT id, title, description, sort_order FROM topics WHERE unit_id = ? ORDER BY sort_order`,
+          unit.id,
+        );
+        if (legacyTopics.length) {
+          const records = legacyTopics.map((topic) => ({
+            id: topic.id, class_unit_id: unit.id, title: topic.title,
+            description: topic.description || '', sort_order: topic.sort_order,
+          }));
+          const { error } = await supabase.from('class_unit_topics').upsert(records, { onConflict: 'id' });
+          if (error) console.warn('Could not migrate saved unit topics to the server:', error.message);
+          syncedTopics.push(...records);
+        }
+      }
+      if (!syncedAssessments.some((assessment) => assessment.class_unit_id === unit.id)) {
+        const legacyAssessments = await db.getAllAsync<any>(
+          `SELECT id, type, date, venue FROM assessments WHERE unit_id = ? AND date IS NOT NULL`,
+          unit.id,
+        );
+        if (legacyAssessments.length) {
+          const records = legacyAssessments.map((assessment) => ({
+            id: assessment.id, class_unit_id: unit.id,
+            assessment_type: assessment.type, scheduled_at: assessment.date,
+            venue: assessment.venue || '',
+          }));
+          const { error } = await supabase.from('class_unit_assessments').upsert(records, {
+            onConflict: 'class_unit_id,assessment_type',
+          });
+          if (error) console.warn('Could not migrate saved assessment dates to the server:', error.message);
+          syncedAssessments.push(...records);
+        }
+      }
+    }
   }
   const lecturerNamesByUnit = new Map<string, string[]>();
   for (const row of lecturerNamesResult.data || []) {
@@ -401,6 +459,50 @@ async function cacheServerClassUnits(
         );
       } else {
         await db.runAsync(`DELETE FROM lessons WHERE unit_id = ?`, unit.id);
+      }
+
+      const unitTopics = syncedTopics.filter((topic) => topic.class_unit_id === unit.id);
+      for (const topic of unitTopics) {
+        await db.runAsync(
+          `INSERT INTO topics (id, unit_id, title, description, progress, sort_order)
+           VALUES (?, ?, ?, ?, 'not_started', ?)
+           ON CONFLICT(id) DO UPDATE SET
+             unit_id = excluded.unit_id, title = excluded.title,
+             description = excluded.description, sort_order = excluded.sort_order`,
+          topic.id, unit.id, topic.title, topic.description || '', topic.sort_order,
+        );
+      }
+      if (unitTopics.length > 0) {
+        await db.runAsync(
+          `DELETE FROM topics WHERE unit_id = ? AND id NOT IN (${unitTopics.map(() => '?').join(', ')})`,
+          unit.id, ...unitTopics.map((topic) => topic.id),
+        );
+      } else {
+        await db.runAsync(`DELETE FROM topics WHERE unit_id = ?`, unit.id);
+      }
+
+      const unitAssessments = syncedAssessments.filter(
+        (assessment) => assessment.class_unit_id === unit.id,
+      );
+      for (const assessment of unitAssessments) {
+        await db.runAsync(
+          `INSERT INTO assessments (id, unit_id, unit_code, unit_name, type, date, venue, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'upcoming')
+           ON CONFLICT(id) DO UPDATE SET
+             unit_id = excluded.unit_id, unit_code = excluded.unit_code,
+             unit_name = excluded.unit_name, type = excluded.type,
+             date = excluded.date, venue = excluded.venue, status = 'upcoming'`,
+          assessment.id, unit.id, unit.code, unit.title, assessment.assessment_type,
+          assessment.scheduled_at, assessment.venue || '',
+        );
+      }
+      if (unitAssessments.length > 0) {
+        await db.runAsync(
+          `DELETE FROM assessments WHERE unit_id = ? AND id NOT IN (${unitAssessments.map(() => '?').join(', ')})`,
+          unit.id, ...unitAssessments.map((assessment) => assessment.id),
+        );
+      } else {
+        await db.runAsync(`DELETE FROM assessments WHERE unit_id = ?`, unit.id);
       }
 
       const unitAnnouncements = (unitAnnouncementsResult.data || []).filter(
@@ -587,6 +689,7 @@ export async function hydrateClassDetail(
   let serverMembership: { role: string } | null = null;
   let serverRoster: {
     id: string;
+    user_id: string;
     display_name: string;
     reg_no: string;
     joined_at: string;
@@ -619,7 +722,7 @@ export async function hydrateClassDetail(
     if (serverMembership) {
       const { data: roster, error: rosterError } = await supabase
         .from('class_members')
-        .select('id, display_name, reg_no, joined_at')
+        .select('id, user_id, display_name, reg_no, joined_at')
         .eq('class_id', classId)
         .eq('status', 'active')
         .order('joined_at', { ascending: true });
@@ -651,7 +754,7 @@ export async function hydrateClassDetail(
     if (serverLecturerUnitIds.length > 0) {
       const { data: roster, error: rosterError } = await supabase
         .from('class_members')
-        .select('id, display_name, reg_no, joined_at')
+        .select('id, user_id, display_name, reg_no, joined_at')
         .eq('class_id', classId)
         .eq('status', 'active')
         .order('joined_at', { ascending: true });
@@ -783,6 +886,7 @@ export async function hydrateClassDetail(
       return {
         id: localId,
         serverId: serverMember.id,
+        userId: serverMember.user_id || undefined,
         name: serverMember.display_name,
         regNo: serverMember.reg_no,
         joinedAt: serverMember.joined_at,
@@ -792,6 +896,7 @@ export async function hydrateClassDetail(
   } else {
     members = memberRows.map((m) => ({
       id: m.id,
+      userId: m.user_id || undefined,
       name: m.name,
       regNo: m.reg_no,
       joinedAt: m.joined_at,
@@ -1001,6 +1106,10 @@ async function fetchMyClassDetailsForSession(
   session: LocalClassSession,
 ): Promise<ClassDetail[]> {
   if (!IS_DEV_TESTING && session.role === 'student') {
+    const { error: enrollmentRepairError } = await supabase.rpc('sync_my_class_unit_enrollments');
+    if (enrollmentRepairError) {
+      throw new Error('Could not refresh your class unit enrollments from the server.');
+    }
     const { data: memberships, error: membershipsError } = await supabase
       .from('class_members')
       .select('id, class_id, user_id, role, display_name, reg_no, joined_at')
@@ -1421,6 +1530,10 @@ export async function joinClassByCode(code: string): Promise<{
 
     await cacheServerClass(db, serverClass, { id: session.user_id, name: session.name }, 'student');
     await fetchMyClassDetails();
+    // Class membership and unit content are synced by fetchMyClassDetails. The
+    // historical activity backfill is created atomically by the join RPC; wait
+    // for its durable notifications to reach SQLite before returning success.
+    await syncUserNotifications(db, session.user_id);
     const detail = await hydrateClassDetail(joinedClassId);
     return { success: true, classDetail: detail || undefined };
   }
@@ -1875,10 +1988,11 @@ export async function removeClassMember(classId: string, memberId: string): Prom
     if (authError || !authData.user || authData.user.id !== session?.user_id) {
       throw new Error('Your signed-in account could not be verified. Sign in again.');
     }
-    const localMember = await db.getFirstAsync<{ server_id: string | null }>(
-      `SELECT server_id FROM class_members WHERE id = ? AND class_id = ?`,
-      memberId,
-      classId,
+    const localMember = await db.getFirstAsync<{ id: string; server_id: string | null }>(
+      `SELECT id, server_id FROM class_members
+       WHERE class_id = ? AND (id = ? OR server_id = ?)
+       LIMIT 1`,
+      classId, memberId, memberId,
     );
     if (!localMember?.server_id) throw new Error('Class member not found on the server.');
     const { error } = await supabase.rpc('remove_class_member', {
@@ -1886,7 +2000,12 @@ export async function removeClassMember(classId: string, memberId: string): Prom
       p_member_id: localMember.server_id,
     });
     if (error) throw new Error(error.message || 'Could not remove the class member.');
-    await fetchMyClassDetails();
+    await withSerializedTransaction(db, async () => {
+      await db.runAsync(`DELETE FROM class_members WHERE id = ? AND class_id = ?`, localMember.id, classId);
+    });
+    try { await fetchMyClassDetails(); } catch (refreshError) {
+      console.warn('Class member was removed, but the roster refresh failed:', refreshError);
+    }
     return;
   }
   const authorized = await db.getFirstAsync<{ id: string }>(

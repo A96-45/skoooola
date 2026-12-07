@@ -1,4 +1,4 @@
-import { Stack, usePathname, useRouter } from 'expo-router';
+import { Stack, usePathname, useRouter, type Href } from 'expo-router';
 import React from 'react';
 import { StyleSheet, View } from 'react-native';
 import FloatingBottomNav, { BottomNavItem } from '../../components/ui/FloatingBottomNav';
@@ -11,16 +11,16 @@ const STUDENT_NAV_ITEMS: BottomNavItem[] = [
     activeIcon: 'home',
   },
   {
-    label: 'Units',
+    label: 'Courses',
     path: '/student/units',
-    icon: 'book-outline',
-    activeIcon: 'book',
+    icon: 'school-outline',
+    activeIcon: 'school',
   },
   {
     label: 'Profile',
     path: '/student/profile',
-    icon: 'person-outline',
-    activeIcon: 'person',
+    icon: 'person-circle-outline',
+    activeIcon: 'person-circle',
   },
 ];
 
@@ -29,11 +29,7 @@ export default function StudentLayout() {
   const currentPath = usePathname();
 
   const handleNavigation = (path: string) => {
-    if (path === '/student/dashboard') {
-      if (currentPath !== path) router.dismissTo('/student/dashboard');
-      return;
-    }
-    if (currentPath !== path) router.navigate(path as any);
+    if (currentPath !== path) router.replace(path as Href);
   };
 
   return (
