@@ -6,6 +6,15 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
 import { useApi } from '../../context/ApiContext';
 
+type PlannerSourceItem = {
+  id: string;
+  title: string;
+  description: string;
+  date: string;
+  time: string;
+  type: 'lesson' | 'assignment' | 'exam' | 'study';
+};
+
 interface PlannerEvent {
   id: string;
   title: string;
@@ -31,26 +40,55 @@ export default function LecturerPlannerPage() {
   const [newEvent, setNewEvent] = useState<Partial<PlannerEvent>>({ type: 'personal' });
   const [showDatePicker, setShowDatePicker] = useState(false);
   const [showTimePicker, setShowTimePicker] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const applyPlannerItems = useCallback((items: PlannerSourceItem[]) => {
+    const mapped: PlannerEvent[] = items.map((item) => ({
+      id: item.id,
+      title: item.title,
+      description: item.description,
+      date: item.date,
+      time: item.time,
+      type:
+        item.type === 'exam'
+          ? 'exam'
+          : item.type === 'lesson'
+          ? 'class'
+          : 'office_hours',
+    }));
+    setLiveEvents(mapped);
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
-      api.fetchPlanner().then((items) => {
-        const mapped: PlannerEvent[] = items.map((item) => ({
-          id: item.id,
-          title: item.title,
-          description: item.description,
-          date: item.date,
-          time: item.time,
-          type:
-            item.type === 'exam'
-              ? 'exam'
-              : item.type === 'lesson'
-              ? 'class'
-              : 'office_hours',
-        }));
-        setLiveEvents(mapped);
-      });
-    }, [api])
+      let active = true;
+      setLoadError(null);
+      void (async () => {
+        try {
+          const cached = await api.fetchCachedPlanner();
+          if (cached && active) applyPlannerItems(cached);
+        } catch (error) {
+          if (active) {
+            setLoadError(error instanceof Error ? error.message : 'Could not load saved planner data.');
+          }
+        }
+
+        try {
+          const latest = await api.fetchPlanner();
+          if (active) {
+            applyPlannerItems(latest);
+            setLoadError(null);
+          }
+        } catch (error) {
+          if (active) {
+            setLoadError(error instanceof Error ? error.message : 'Could not refresh the planner.');
+          }
+        }
+      })();
+      return () => {
+        active = false;
+      };
+    }, [api, applyPlannerItems])
   );
 
   const events = [...liveEvents, ...customEvents];
@@ -81,6 +119,11 @@ export default function LecturerPlannerPage() {
           <Text style={styles.addButtonText}>Add Event</Text>
         </TouchableOpacity>
       </View>
+      {loadError && (
+        <Text style={{ color: '#fca5a5', paddingHorizontal: 20, paddingBottom: 10 }}>
+          Showing saved events where available. Refresh failed: {loadError}
+        </Text>
+      )}
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         {events.length === 0 ? (
           <View style={styles.emptyState}>

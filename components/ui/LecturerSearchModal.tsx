@@ -36,8 +36,6 @@ export function LecturerSearchModal({ visible, onClose, onSelect }: LecturerSear
     const searchLecturers = async (query: string) => {
         setIsSearching(true);
         try {
-            // Simulate API call
-            await new Promise(resolve => setTimeout(resolve, 1000));
             const mockResults: Lecturer[] = [
                 {
                     id: '1',
@@ -56,7 +54,7 @@ export function LecturerSearchModal({ visible, onClose, onSelect }: LecturerSear
                 l.email.toLowerCase().includes(query.toLowerCase())
             );
             setResults(mockResults);
-        } catch (err) {
+        } catch {
             setError('Failed to search lecturers. Please try again.');
         } finally {
             setIsSearching(false);
@@ -85,9 +83,6 @@ export function LecturerSearchModal({ visible, onClose, onSelect }: LecturerSear
 
         setIsSearching(true);
         try {
-            // Simulate API call
-            await new Promise(resolve => setTimeout(resolve, 1000));
-            
             const newLecturer: Lecturer = {
                 id: Date.now().toString(),
                 name: newLecturerEmail.split('@')[0].replace('.', ' '),
@@ -96,7 +91,7 @@ export function LecturerSearchModal({ visible, onClose, onSelect }: LecturerSear
             
             onSelect(newLecturer);
             onClose();
-        } catch (err) {
+        } catch {
             setError('Failed to add lecturer. Please try again.');
         } finally {
             setIsSearching(false);

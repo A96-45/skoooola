@@ -16,7 +16,10 @@ import * as DocumentPicker from 'expo-document-picker';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useApi } from '../../../context/ApiContext';
 import { useAuth } from '../../../context/AuthContext';
+import { supabase } from '../../../services/supabaseClient';
 import LoadingIndicator from '../../../components/ui/LoadingIndicator';
+import { openExternalDocument } from '../../../services/openExternalDocument';
+import { flushOutboxToSupabase } from '../../../services/sync/SupabaseSyncService';
 import type {
   Assessment,
   Assignment,
@@ -34,9 +37,9 @@ const statusColor: Record<LessonStatus, string> = {
 };
 
 const statusLabel: Record<LessonStatus, string> = {
-  online: 'ONLINE',
-  physical: 'PHYSICAL',
-  no_class: 'NO CLASS',
+  online: 'CONFIRMED · ONLINE',
+  physical: 'CONFIRMED · PHYSICAL',
+  no_class: 'CONFIRMED · NO CLASS',
   not_confirmed: 'NOT CONFIRMED',
 };
 
@@ -68,33 +71,154 @@ export default function StudentUnitWorkspace() {
     assignments: Assignment[];
     assessments: Assessment[];
   } | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [openingResourceId, setOpeningResourceId] = useState<string | null>(null);
 
   // Submission modal (multi-file + offline queue)
   const [submitTarget, setSubmitTarget] = useState<Assignment | null>(null);
   const [submissionNote, setSubmissionNote] = useState('');
   const [pickedFiles, setPickedFiles] = useState<Array<{ name: string; uri?: string }>>([]);
+  const [submitting, setSubmitting] = useState(false);
+  const [submissionOutcome, setSubmissionOutcome] = useState<'submitted' | 'pending' | null>(null);
+  const [submissionError, setSubmissionError] = useState<string | null>(null);
 
   // Collaborative Group Workspace
   const [groupDraft, setGroupDraft] = useState('');
   const [savingGroupDraft, setSavingGroupDraft] = useState(false);
 
-  const load = useCallback(async () => {
-    if (!unitId) return;
-    const data = await api.fetchStudentUnitWorkspace(unitId);
+  const applyWorkspace = useCallback((data: typeof workspace) => {
     setWorkspace(data);
     if (data?.unit.groupWorkspace) {
       setGroupDraft(data.unit.groupWorkspace.sharedDraft);
     }
-  }, [api, unitId]);
+  }, []);
+
+  const load = useCallback(async (isActive: () => boolean = () => true) => {
+    if (!unitId) return;
+    setLoadError(null);
+    try {
+      const cached = await api.fetchCachedStudentUnitWorkspace(unitId);
+      if (cached && isActive()) applyWorkspace(cached);
+    } catch (error) {
+      if (isActive()) {
+        setLoadError(error instanceof Error ? error.message : 'Could not load saved unit data.');
+      }
+    }
+    try {
+      const latest = await api.fetchStudentUnitWorkspace(unitId);
+      if (isActive()) {
+        applyWorkspace(latest);
+        setLoadError(null);
+      }
+    } catch (error) {
+      if (isActive()) {
+        setLoadError(error instanceof Error ? error.message : 'Could not refresh this unit.');
+      }
+    }
+  }, [api, applyWorkspace, unitId]);
 
   useEffect(() => {
-    load();
+    let active = true;
+    void load(() => active);
+    return () => {
+      active = false;
+    };
   }, [load]);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    const channel = supabase
+      .channel(`student-unit-notifications-${user.id}-${unitId}`)
+      .on('postgres_changes', {
+        event: 'INSERT', schema: 'public', table: 'user_notifications',
+        filter: `recipient_user_id=eq.${user.id}`,
+      }, () => {
+        void (async () => {
+          await api.fetchAlerts();
+          await api.fetchMyClassDetails().catch(() => []);
+          await load();
+        })();
+      })
+      .subscribe();
+    return () => { void supabase.removeChannel(channel); };
+  }, [api, load, unitId, user?.id]);
 
   const handleToggleTopic = async (topicId: string) => {
     if (!unitId) return;
     await api.toggleTopicProgress(unitId, topicId);
     await load();
+  };
+
+  const handleOpenResource = async (resource: ClassUnit['resources'][number]) => {
+    setOpeningResourceId(resource.id);
+    try {
+      let localUri = resource.localUri;
+      if (!localUri && resource.storagePath && user?.id) {
+        const cache = await import('../../../services/UnitResourceCache');
+        await cache.syncStudentUnitResourceDownloads(user.id);
+        localUri = (await cache.getCachedStudentResourceUri(user.id, resource.id)) || undefined;
+      }
+      if (localUri) {
+        await openExternalDocument(localUri, resource.mimeType);
+      } else {
+        const url = resource.storagePath
+          ? await api.createUnitResourceSignedUrl(resource.id)
+          : resource.fileUri;
+        if (!url) throw new Error('This document is not available in private storage yet.');
+        await openExternalDocument(url, resource.mimeType);
+      }
+    } catch (error) {
+      Alert.alert(
+        'Could Not Open Resource',
+        error instanceof Error ? error.message : 'Check your connection and try again.',
+      );
+    } finally {
+      setOpeningResourceId(null);
+    }
+  };
+
+  const handleOpenAssignmentDocument = async (document: { name: string; uri?: string }) => {
+    const currentUnit = workspace?.unit;
+    if (!currentUnit) return;
+    try {
+      if (!document.uri) throw new Error('This assignment has no attached document.');
+      if (/^(file|content|https?):\/\//i.test(document.uri)) {
+        await openExternalDocument(document.uri);
+        return;
+      }
+      const cachedResource = currentUnit.resources.find((resource) => resource.id === document.uri);
+      if (cachedResource && user?.id) {
+        let localUri = cachedResource.localUri;
+        if (!localUri) {
+          const cache = await import('../../../services/UnitResourceCache');
+          await cache.syncStudentUnitResourceDownloads(user.id);
+          localUri = (await cache.getCachedStudentResourceUri(user.id, cachedResource.id)) || undefined;
+        }
+        if (localUri) {
+          await openExternalDocument(localUri, cachedResource.mimeType);
+          return;
+        }
+      }
+      if (cachedResource) {
+        const url = await api.createUnitResourceSignedUrl(cachedResource.id);
+        await openExternalDocument(url, cachedResource.mimeType);
+        return;
+      }
+      const url = await api.createUnitResourceSignedUrl(document.uri);
+      await openExternalDocument(url, cachedResource?.mimeType);
+    } catch (error) {
+      Alert.alert('Could Not Open Assignment File', error instanceof Error ? error.message : 'Check your connection and try again.');
+    }
+  };
+
+  const handleOpenOwnSubmissionFile = async (file: { path?: string; localUri?: string }) => {
+    try {
+      const uri = file.path ? await api.createSubmissionSignedUrl(file.path) : file.localUri;
+      if (!uri) throw new Error('This file is not available yet.');
+      await openExternalDocument(uri);
+    } catch (error) {
+      Alert.alert('Could Not Open Submission', error instanceof Error ? error.message : 'Check your connection and try again.');
+    }
   };
 
   const handlePickSubmissionFiles = async () => {
@@ -105,27 +229,41 @@ export default function StudentUnitWorkspace() {
         copyToCacheDirectory: true,
       });
       if (res.canceled || !res.assets) return;
-      setPickedFiles((prev) => [
-        ...prev,
-        ...res.assets.map((a) => ({ name: a.name || 'attachment.pdf', uri: a.uri })),
-      ]);
+      const available = Math.max(0, 5 - pickedFiles.length);
+      const added = res.assets.slice(0, available).map((a) => ({ name: a.name || 'Attachment', uri: a.uri }));
+      if (res.assets.length > available) Alert.alert('File limit', 'You can attach up to five files per attempt.');
+      setPickedFiles((prev) => [...prev, ...added]);
     } catch {
       Alert.alert('File Error', 'Could not pick files.');
     }
   };
 
   const handleSubmitWork = async () => {
-    if (!submitTarget) return;
+    if (!submitTarget || submitting) return;
+    setSubmitting(true);
+    setSubmissionError(null);
     try {
-      await api.submitStudentAssignment(submitTarget.id, submissionNote, pickedFiles);
-      setSubmitTarget(null);
-      setSubmissionNote('');
-      setPickedFiles([]);
+      const status = await api.submitStudentAssignment(submitTarget.id, submissionNote, pickedFiles);
+      setSubmissionOutcome(status);
       await load();
-      Alert.alert('Submission Saved', 'Your work is saved on this device.');
     } catch (error) {
-      Alert.alert('Submission Failed', error instanceof Error ? error.message : 'Could not save submission.');
+      setSubmissionError(error instanceof Error ? error.message : 'Could not save submission.');
+    } finally {
+      setSubmitting(false);
     }
+  };
+
+  const closeSubmissionModal = () => {
+    setSubmitTarget(null);
+    setSubmissionNote('');
+    setPickedFiles([]);
+    setSubmissionOutcome(null);
+    setSubmissionError(null);
+  };
+
+  const retrySubmissionSync = async () => {
+    await flushOutboxToSupabase();
+    await load();
   };
 
   const handleSaveGroupDraft = async () => {
@@ -186,15 +324,29 @@ export default function StudentUnitWorkspace() {
   if (!workspace) {
     return (
       <SafeAreaView style={styles.loadingContainer}>
-        <LoadingIndicator />
+        {loadError ? (
+          <View style={{ alignItems: 'center', gap: 12, padding: 24 }}>
+            <Text style={{ color: '#fca5a5', textAlign: 'center' }}>{loadError}</Text>
+            <TouchableOpacity onPress={() => void load()}>
+              <Text style={{ color: '#00ffd0', fontWeight: '700' }}>Try again</Text>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <LoadingIndicator />
+        )}
       </SafeAreaView>
     );
   }
 
-  const { unit, className, university, assignments, assessments } = workspace;
+  const { unit, university, assignments, assessments } = workspace;
 
   return (
     <SafeAreaView style={styles.container}>
+      {loadError && (
+        <Text style={{ color: '#fca5a5', paddingHorizontal: 16, paddingTop: 8 }}>
+          Showing saved information. {loadError}
+        </Text>
+      )}
       <BlurView intensity={20} tint="dark" style={StyleSheet.absoluteFill} />
 
       {/* Header */}
@@ -251,7 +403,6 @@ export default function StudentUnitWorkspace() {
             <View style={styles.capsule}>
               <Text style={styles.capsuleTitle}>Unit Overview</Text>
               <Text style={styles.desc}>{unit.description}</Text>
-              <Text style={styles.metaLine}>Class: {className}</Text>
               <Text style={styles.metaLine}>
                 Lecturer:{' '}
                 {unit.lecturers.length > 0
@@ -348,31 +499,39 @@ export default function StudentUnitWorkspace() {
               )}
             </View>
 
-            <View style={styles.capsule}>
-              <Text style={styles.capsuleTitle}>PDF Notes, Slides & Past Papers</Text>
+            <View style={styles.resourceSection}>
+              <Text style={styles.resourceHeading}>Learning Materials</Text>
               {unit.resources.length === 0 ? (
-                <Text style={styles.emptyText}>No PDF notes uploaded by your lecturer yet.</Text>
+                <Text style={styles.emptyText}>No learning materials uploaded by your lecturer yet.</Text>
               ) : (
                 unit.resources.map((r) => (
                   <TouchableOpacity
                     key={r.id}
-                    style={styles.rowItem}
+                    style={styles.resourceRow}
                     activeOpacity={0.75}
-                    onPress={() =>
-                      Alert.alert(
-                        r.fileName || r.title,
-                        `Category: ${r.category}\nUploaded: ${r.uploadedAt}${r.fileSize ? `\nSize: ${r.fileSize}` : ''}`
-                      )
-                    }
+                    onPress={() => void handleOpenResource(r)}
+                    disabled={openingResourceId === r.id}
                   >
-                    <Ionicons name="document-text-outline" size={20} color="#00ffd0" style={{ marginRight: 10 }} />
-                    <View style={{ flex: 1 }}>
+                    <View style={styles.resourceIcon}>
+                      <Ionicons name="document-text-outline" size={21} color="#e76f51" />
+                      <Text style={styles.resourceExtension}>
+                        {(r.fileName || r.title).split('.').pop()?.toUpperCase() || 'FILE'}
+                      </Text>
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0 }}>
                       <Text style={styles.itemTitle}>{r.fileName || r.title}</Text>
                       <Text style={styles.itemSub}>
                         {r.category} {r.fileSize ? `· ${r.fileSize}` : ''} · {r.uploadedAt}
                       </Text>
                     </View>
-                    <Ionicons name="download-outline" size={16} color="#9ca3af" />
+                    <Text style={styles.resourceAvailability}>
+                      {openingResourceId === r.id ? 'Preparing document…' : r.localUri ? 'Available offline' : 'Downloads when connected'}
+                    </Text>
+                    <Ionicons
+                      name={openingResourceId === r.id ? 'hourglass-outline' : 'open-outline'}
+                      size={16}
+                      color="#9ca3af"
+                    />
                   </TouchableOpacity>
                 ))
               )}
@@ -381,8 +540,8 @@ export default function StudentUnitWorkspace() {
         )}
 
         {activeTab === 'assignments' && (
-          <View style={styles.capsule}>
-            <Text style={styles.capsuleTitle}>Unit Assignments</Text>
+          <View style={styles.resourceSection}>
+            <Text style={styles.resourceHeading}>Assignments</Text>
             {assignments.length === 0 ? (
               <Text style={styles.emptyText}>No assignments published yet.</Text>
             ) : (
@@ -394,9 +553,30 @@ export default function StudentUnitWorkspace() {
                       {a.type === 'group' ? 'Group Work' : 'Individual'} · Due{' '}
                       {new Date(a.dueDate).toLocaleDateString()}
                     </Text>
+                    <Text style={styles.helperText}>
+                      Up to {a.maxAttempts || 1} {(a.maxAttempts || 1) === 1 ? 'attempt' : 'attempts'}
+                      {a.lastSubmittedAt ? ` · Latest received ${new Date(a.lastSubmittedAt).toLocaleString()}` : ''}
+                    </Text>
+                    {a.lateCutoffAt && a.lateCutoffAt !== a.dueDate ? (
+                      <Text style={styles.helperText}>Late work accepted until {new Date(a.lateCutoffAt).toLocaleString()}</Text>
+                    ) : null}
                     {a.instructions && (
                       <Text style={styles.itemSub}>{a.instructions}</Text>
                     )}
+                    {(a.taskDocs || []).map((document, index) => (
+                      <TouchableOpacity
+                        key={`${document.uri || document.name}-${index}`}
+                        style={styles.assignmentDocumentRow}
+                        onPress={() => void handleOpenAssignmentDocument(document)}
+                      >
+                        <View style={styles.resourceIcon}>
+                          <Ionicons name="document-text-outline" size={20} color="#e76f51" />
+                          <Text style={styles.resourceExtension}>FILE</Text>
+                        </View>
+                        <Text style={[styles.itemTitle, { flex: 1 }]} numberOfLines={1}>{document.name}</Text>
+                        <Ionicons name="open-outline" size={16} color="#9ca3af" />
+                      </TouchableOpacity>
+                    ))}
                     {a.submissionNote && (
                       <Text style={styles.noteText}>Note: {a.submissionNote}</Text>
                     )}
@@ -411,7 +591,15 @@ export default function StudentUnitWorkspace() {
                       </Text>
                     )}
                   </View>
-                  {a.submitted ? (
+                  {a.submissionStatus === 'failed' ? (
+                    <TouchableOpacity onPress={() => void retrySubmissionSync()} accessibilityRole="button">
+                      <Text style={[styles.statusText, { color: '#fca5a5' }]}>RETRY SYNC</Text>
+                    </TouchableOpacity>
+                  ) : a.submissionStatus === 'pending' ? (
+                    <View style={[styles.statusTag, { backgroundColor: '#facc1520' }]}>
+                      <Text style={[styles.statusText, { color: '#facc15' }]}>SYNC PENDING</Text>
+                    </View>
+                  ) : a.submitted && (a.attemptsUsed || 0) >= (a.maxAttempts || 1) ? (
                     <View style={[styles.statusTag, { backgroundColor: '#4ade8020' }]}>
                       <Text style={[styles.statusText, { color: '#4ade80' }]}>
                         SUBMITTED
@@ -422,9 +610,35 @@ export default function StudentUnitWorkspace() {
                       style={styles.submitBtn}
                       onPress={() => setSubmitTarget(a)}
                     >
-                      <Text style={styles.submitBtnText}>Submit</Text>
+                      <Text style={styles.submitBtnText}>{a.attemptsUsed ? 'Resubmit' : 'Submit'}</Text>
                     </TouchableOpacity>
                   )}
+                  {a.attemptsUsed ? (
+                    <Text style={styles.helperText}>
+                      Attempt {a.attemptsUsed} of {a.maxAttempts || 1}
+                    </Text>
+                  ) : null}
+                  {a.submissionSyncError ? (
+                    <Text style={[styles.helperText, { color: '#fca5a5' }]}>{a.submissionSyncError}</Text>
+                  ) : null}
+                    {(a.attemptHistory || []).map((attempt) => (
+                      <View key={attempt.id} style={{ marginTop: 6 }}>
+                        <Text style={styles.helperText}>
+                          Attempt {attempt.attemptNumber} · {attempt.pending ? 'Waiting to sync' : new Date(attempt.submittedAt).toLocaleString()}
+                          {attempt.late ? ' · Late' : ''}
+                        </Text>
+                        {attempt.grade ? (
+                          <Text style={[styles.helperText, { color: '#4ade80' }]}>
+                            Grade: {attempt.grade}{attempt.feedback ? ` · ${attempt.feedback}` : ''}
+                          </Text>
+                        ) : null}
+                        {attempt.files.map((file, index) => (
+                          <TouchableOpacity key={`${attempt.id}-${index}`} onPress={() => void handleOpenOwnSubmissionFile(file)}>
+                            <Text style={[styles.helperText, { color: '#00ffd0' }]}>{file.name} · Open</Text>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                    ))}
                 </View>
               ))
             )}
@@ -558,12 +772,43 @@ export default function StudentUnitWorkspace() {
         visible={!!submitTarget}
         transparent
         animationType="fade"
-        onRequestClose={() => setSubmitTarget(null)}
+        onRequestClose={closeSubmissionModal}
       >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
+            {submissionOutcome ? (
+              <>
+                <View style={{ alignItems: 'center', paddingVertical: 12 }}>
+                  <Ionicons
+                    name={submissionOutcome === 'submitted' ? 'checkmark-circle' : 'cloud-upload-outline'}
+                    size={42}
+                    color={submissionOutcome === 'submitted' ? '#4ade80' : '#facc15'}
+                  />
+                  <Text style={[styles.modalTitle, { textAlign: 'center', marginTop: 12 }]}>
+                    {submissionOutcome === 'submitted' ? 'Submission received' : 'Saved, waiting to sync'}
+                  </Text>
+                  <Text style={[styles.helperText, { textAlign: 'center', lineHeight: 20 }]}>
+                    {submissionOutcome === 'submitted'
+                      ? 'Your lecturer can now review your work. You can find your submission in this assignment.'
+                      : 'Your work is safe on this device. Skoola will send it when your connection is back; this assignment will show Sync pending.'}
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  style={[styles.modalBtn, { backgroundColor: '#00ffd0', width: '100%', marginTop: 8 }]}
+                  onPress={closeSubmissionModal}
+                >
+                  <Text style={{ color: '#000', fontWeight: '700' }}>Done</Text>
+                </TouchableOpacity>
+              </>
+            ) : <>
             <Text style={styles.modalTitle}>Submit Assignment</Text>
             <Text style={styles.itemSub}>{submitTarget?.title}</Text>
+            <Text style={styles.helperText}>
+              Attempt {(submitTarget?.attemptsUsed || 0) + 1} of {submitTarget?.maxAttempts || 1} · due {submitTarget?.dueDate ? new Date(submitTarget.dueDate).toLocaleString() : 'date not set'}
+              {submitTarget?.lateCutoffAt && submitTarget.lateCutoffAt !== submitTarget.dueDate
+                ? ` · late work until ${new Date(submitTarget.lateCutoffAt).toLocaleString()}`
+                : ''}
+            </Text>
             <TextInput
               style={styles.modalInput}
               placeholder="Typed answer or submission note..."
@@ -593,27 +838,36 @@ export default function StudentUnitWorkspace() {
               </Text>
             </TouchableOpacity>
             {pickedFiles.map((f, i) => (
-              <Text key={i} style={{ color: '#9ca3af', fontSize: 11, marginBottom: 4 }}>
-                • {f.name}
-              </Text>
+              <View key={`${f.uri}-${i}`} style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 5 }}>
+                <Text style={{ color: '#9ca3af', fontSize: 11, flex: 1 }} numberOfLines={1}>{f.name}</Text>
+                <TouchableOpacity onPress={() => setPickedFiles((prev) => prev.filter((_, index) => index !== i))}>
+                  <Ionicons name="close-circle-outline" size={18} color="#9ca3af" />
+                </TouchableOpacity>
+              </View>
             ))}
+            {submissionError ? (
+              <Text style={{ color: '#fca5a5', fontSize: 12, marginBottom: 8 }}>{submissionError}</Text>
+            ) : null}
             <Text style={styles.helperText}>
-              Submissions are stored locally on this device. Cloud sync is not configured.
+              Your submission is saved on this device first, then sent securely when you’re online.
             </Text>
             <View style={{ flexDirection: 'row', gap: 10, marginTop: 6 }}>
               <TouchableOpacity
                 style={[styles.modalBtn, { backgroundColor: '#18181b' }]}
-                onPress={() => setSubmitTarget(null)}
+                onPress={closeSubmissionModal}
+                disabled={submitting}
               >
                 <Text style={{ color: '#9ca3af', fontWeight: '600' }}>Cancel</Text>
               </TouchableOpacity>
               <TouchableOpacity
                 style={[styles.modalBtn, { backgroundColor: '#00ffd0' }]}
                 onPress={handleSubmitWork}
+                disabled={submitting || (!submissionNote.trim() && pickedFiles.length === 0)}
               >
-                <Text style={{ color: '#000', fontWeight: '700' }}>Confirm Submit</Text>
+                <Text style={{ color: '#000', fontWeight: '700' }}>{submitting ? 'Saving…' : 'Confirm Submit'}</Text>
               </TouchableOpacity>
             </View>
+            </>}
           </View>
         </View>
       </Modal>
@@ -678,6 +932,22 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
     borderBottomWidth: 1,
     borderBottomColor: '#1f1f26',
+  },
+  resourceSection: { marginBottom: 20 },
+  resourceHeading: { fontSize: 17, fontWeight: '700', color: '#ffffff', marginBottom: 6 },
+  resourceRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#303036',
+  },
+  resourceIcon: {
+    width: 42, height: 48, borderRadius: 5, backgroundColor: '#f5f3f0',
+    alignItems: 'center', justifyContent: 'center',
+  },
+  resourceExtension: { fontSize: 7, fontWeight: '800', color: '#5a514d', marginTop: 1 },
+  resourceAvailability: { fontSize: 10, color: '#70c9a2', marginTop: 3 },
+  assignmentDocumentRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#303036',
   },
   itemTitle: { fontSize: 14, fontWeight: '600', color: '#ffffff' },
   itemSub: { fontSize: 12, color: '#9ca3af', marginTop: 2 },

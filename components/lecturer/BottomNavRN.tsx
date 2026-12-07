@@ -32,9 +32,11 @@ export default function BottomNavRN() {
       items={LECTURER_NAV_ITEMS}
       currentPath={pathname}
       onNavigate={(path) => {
-        if (pathname !== path) {
-          router.push(path as any);
+        if (path === '/lecturer/dashboard') {
+          if (pathname !== path) router.dismissTo('/lecturer/dashboard');
+          return;
         }
+        if (pathname !== path) router.navigate(path as any);
       }}
     />
   );

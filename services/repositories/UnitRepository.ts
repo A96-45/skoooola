@@ -1,12 +1,22 @@
 import * as Crypto from 'expo-crypto';
-import { getDatabase, getLocalSession } from '../database/LocalDatabase';
+import { getDatabase, getLocalSession, withSerializedTransaction } from '../database/LocalDatabase';
 import { enqueueOutbox } from '../sync/SyncQueue';
-import { fetchMyClassDetails, hydrateClassDetail } from './ClassRepository';
+import {
+  fetchCachedMyClassDetails,
+  fetchMyClassDetails,
+  hydrateClassDetail,
+} from './ClassRepository';
 import { assertLecturerUnitAccess, assertUnitAccess, getActiveAccount } from './access';
 import { ensureGroupWorkspace, getCurrentUnitGroup } from './groupMembership';
+import { IS_DEV_TESTING } from '../../config/env';
+import { supabase } from '../supabaseClient';
+import { syncUserNotifications } from '../NotificationSync';
+import { syncRemoteUnitSubmissions } from './AssignmentRepository';
+import { flushOutboxToSupabase } from '../sync/SupabaseSyncService';
 import type {
   Assessment,
   Assignment,
+  ClassDetail,
   ClassUnit,
   LecturerHomeSummary,
   LecturerInvite,
@@ -32,6 +42,12 @@ function formatDateLabel(): string {
     month: 'short',
     day: 'numeric',
   });
+}
+
+function formatRpcTime(value: string): string {
+  return /^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?$/.test(value)
+    ? value.slice(0, 5)
+    : value;
 }
 
 function getSubmissionDeadline(dueDate?: string | null, currentTime = Date.now()): {
@@ -109,7 +125,10 @@ function mapSubmissionRow(r: any): SubmissionRecord {
   };
 }
 
-export async function fetchStudentUnitWorkspace(unitId: string): Promise<{
+export async function fetchStudentUnitWorkspace(
+  unitId: string,
+  cachedOnly = false,
+): Promise<{
   unit: ClassUnit;
   className: string;
   university: string;
@@ -119,11 +138,37 @@ export async function fetchStudentUnitWorkspace(unitId: string): Promise<{
   const db = await getDatabase();
   const currentUser = await getLocalSession();
   if (!currentUser) return null;
-  await assertUnitAccess(db, unitId);
+  if (cachedOnly) {
+    const cachedAccess = currentUser.role === 'student'
+      ? await db.getFirstAsync<{ id: string }>(
+          `SELECT ue.id FROM unit_enrollments ue
+           JOIN class_members cm ON cm.id = ue.member_id
+           WHERE ue.unit_id = ? AND cm.user_id = ?`,
+          unitId,
+          currentUser.id,
+        )
+      : await db.getFirstAsync<{ id: string }>(
+          `SELECT id FROM units WHERE id = ? AND invite_status = 'accepted'`,
+          unitId,
+        );
+    if (!cachedAccess) return null;
+  } else {
+    await assertUnitAccess(db, unitId);
+  }
+  const notificationSync = currentUser.role === 'student' && !cachedOnly
+    ? syncUserNotifications(db, currentUser.id)
+    : Promise.resolve();
+  const submissionSync = currentUser.role === 'student' && !cachedOnly && !IS_DEV_TESTING
+    ? flushOutboxToSupabase()
+      .then(() => syncRemoteUnitSubmissions(unitId))
+      .catch((error) => console.warn('Could not refresh your shared submission status:', error))
+    : Promise.resolve();
   const uRow = await db.getFirstAsync<any>(`SELECT * FROM units WHERE id = ?`, unitId);
   if (!uRow) return null;
 
-  let cls = await hydrateClassDetail(uRow.class_id);
+  // The live enrollment check above is authoritative. Hydrate only this unit
+  // from SQLite so opening a unit does not repeat a full class sync.
+  let cls = await hydrateClassDetail(uRow.class_id, { cachedOnly: true, unitId });
   if (!cls) return null;
 
   let unit = cls.units.find((u) => u.id === unitId);
@@ -133,20 +178,19 @@ export async function fetchStudentUnitWorkspace(unitId: string): Promise<{
     const group = await getCurrentUnitGroup(db, unitId, currentUser.id);
     if (group) {
       await ensureGroupWorkspace(db, unitId, group);
-      cls = await hydrateClassDetail(uRow.class_id);
+      cls = await hydrateClassDetail(uRow.class_id, { cachedOnly: true, unitId });
       unit = cls?.units.find((candidate) => candidate.id === unitId);
     }
   }
   if (!cls || !unit) return null;
 
-  const aRows = await db.getAllAsync<any>(
-    `SELECT * FROM assignments WHERE unit_id = ? ORDER BY due_date ASC`,
-    unitId
-  );
-  const submissions = await db.getAllAsync<any>(
-    `SELECT * FROM submissions WHERE unit_id = ? ORDER BY submitted_at DESC`,
-    unitId
-  );
+  const [aRows, submissions, exRows] = await Promise.all([
+    notificationSync.then(() =>
+      db.getAllAsync<any>(`SELECT * FROM assignments WHERE unit_id = ? ORDER BY due_date ASC`, unitId),
+    ),
+    submissionSync.then(() => db.getAllAsync<any>(`SELECT * FROM submissions WHERE unit_id = ? ORDER BY attempt_number DESC, submitted_at DESC`, unitId)),
+    db.getAllAsync<any>(`SELECT * FROM assessments WHERE unit_id = ?`, unitId),
+  ]);
   const submissionsForUser = currentUser.role === 'student'
     ? submissions.filter((submission) => {
         if (submission.submitter_user_id === currentUser.id) return true;
@@ -154,14 +198,38 @@ export async function fetchStudentUnitWorkspace(unitId: string): Promise<{
         return memberIds.includes(currentUser.id);
       })
     : [];
+  const failedSubmissionSync = await db.getAllAsync<{ entity_id: string; last_error: string | null }>(
+    `SELECT entity_id, last_error FROM sync_outbox
+     WHERE entity_type = 'submission' AND status = 'failed'`,
+  );
+  const syncErrorBySubmission = new Map(failedSubmissionSync.map((row) => [row.entity_id, row.last_error || 'Could not sync this submission.']));
   const submissionByAssignment = new Map<string, any>();
+  const attemptsByAssignment = new Map<string, number>();
+  const historyByAssignment = new Map<string, NonNullable<Assignment['attemptHistory']>>();
   for (const submission of submissionsForUser) {
+    const failed = syncErrorBySubmission.has(submission.id);
+    if (!failed) {
+      attemptsByAssignment.set(submission.assignment_id, (attemptsByAssignment.get(submission.assignment_id) || 0) + 1);
+    }
+    const history = historyByAssignment.get(submission.assignment_id) || [];
+    const remoteFiles = JSON.parse(submission.remote_files_json || '[]') as Array<{ name: string; path: string }>;
+    history.push({
+      id: submission.id,
+      attemptNumber: Number(submission.attempt_number) || 1,
+      submittedAt: submission.submitted_at,
+      pending: submission.sync_status !== 'submitted' || failed,
+      late: !!submission.late_submission,
+      grade: submission.released ? submission.grade || undefined : undefined,
+      feedback: submission.released ? submission.feedback || undefined : undefined,
+      files: remoteFiles.length
+        ? remoteFiles.map((file) => ({ name: file.name, path: file.path }))
+        : submission.file_uri ? [{ name: submission.document_name || 'Attachment', localUri: submission.file_uri }] : [],
+    });
+    historyByAssignment.set(submission.assignment_id, history);
     if (!submissionByAssignment.has(submission.assignment_id)) {
       submissionByAssignment.set(submission.assignment_id, submission);
     }
   }
-  const exRows = await db.getAllAsync<any>(`SELECT * FROM assessments WHERE unit_id = ?`, unitId);
-
   return {
     unit,
     className: cls.name,
@@ -171,7 +239,16 @@ export async function fetchStudentUnitWorkspace(unitId: string): Promise<{
       const result = submissionByAssignment.get(row.id);
       return {
         ...assignment,
-        submitted: !!result,
+        submitted: !!result && result.sync_status === 'submitted',
+        submissionStatus: result
+          ? (syncErrorBySubmission.has(result.id) ? 'failed' : result.sync_status)
+          : undefined,
+        submissionSyncError: result ? syncErrorBySubmission.get(result.id) : undefined,
+        attemptsUsed: attemptsByAssignment.get(row.id) || 0,
+        maxAttempts: Math.max(1, Number(row.max_attempts) || 1),
+        lastSubmittedAt: result?.submitted_at,
+        lateCutoffAt: row.late_cutoff_at || row.due_date,
+        attemptHistory: historyByAssignment.get(row.id) || [],
         submissionNote: result?.content_note || undefined,
         submittedFiles: result?.document_name ? [result.document_name] : [],
         grade: result?.released ? result.grade || undefined : undefined,
@@ -182,17 +259,33 @@ export async function fetchStudentUnitWorkspace(unitId: string): Promise<{
   };
 }
 
+export async function fetchCachedStudentUnitWorkspace(unitId: string): Promise<{
+  unit: ClassUnit;
+  className: string;
+  university: string;
+  assignments: Assignment[];
+  assessments: Assessment[];
+} | null> {
+  return fetchStudentUnitWorkspace(unitId, true);
+}
+
 export async function toggleTopicProgress(unitId: string, topicId: string): Promise<void> {
   const db = await getDatabase();
   const account = await getActiveAccount(db);
   if (!account || account.role !== 'student') throw new Error('Sign in with a student account.');
-  await assertUnitAccess(db, unitId);
+  const enrollment = await db.getFirstAsync<{ id: string }>(
+    `SELECT ue.id FROM unit_enrollments ue
+     JOIN class_members cm ON cm.id = ue.member_id
+     WHERE ue.unit_id = ? AND cm.user_id = ?`,
+    unitId, account.id,
+  );
+  if (!enrollment) throw new Error('This saved student account is not enrolled in the unit.');
   const row = await db.getFirstAsync<any>(
     `SELECT progress FROM topics WHERE id = ? AND unit_id = ?`,
     topicId, unitId
   );
   if (!row) return;
-  const order: Array<'not_started' | 'in_progress' | 'completed'> = [
+  const order: ('not_started' | 'in_progress' | 'completed')[] = [
     'not_started',
     'in_progress',
     'completed',
@@ -216,8 +309,26 @@ export async function fetchUnits(): Promise<Unit[]> {
 
 export async function fetchLecturerHomeSummary(): Promise<LecturerHomeSummary> {
   const db = await getDatabase();
+  const user = await getLocalSession();
+  if (user) await syncUserNotifications(db, user.id);
+  const [classes, liveInvites] = await Promise.all([
+    fetchMyClassDetails(),
+    !IS_DEV_TESTING ? fetchLecturerInvites().catch(() => null) : Promise.resolve(null),
+  ]);
+  return buildLecturerHomeSummary(classes, liveInvites?.length ?? null);
+}
+
+export async function fetchCachedLecturerHomeSummary(): Promise<LecturerHomeSummary | null> {
+  const classes = await fetchCachedMyClassDetails();
+  return classes ? buildLecturerHomeSummary(classes) : null;
+}
+
+async function buildLecturerHomeSummary(
+  classes: ClassDetail[],
+  prefetchedInviteCount?: number | null,
+): Promise<LecturerHomeSummary> {
+  const db = await getDatabase();
   const currentUser = await getLocalSession();
-  const classes = await fetchMyClassDetails();
   const todayDay = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date().getDay()];
   const allLessons: TodayLesson[] = [];
   const todayLessons: TodayLesson[] = [];
@@ -247,9 +358,34 @@ export async function fetchLecturerHomeSummary(): Promise<LecturerHomeSummary> {
     }
   }
 
-  const unconfirmedLessons = todayLessons.filter((l) => l.status === 'not_confirmed');
-  const pendingInv = currentUser
-    ? await db.getFirstAsync<{ cnt: number }>(
+  const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const dayAbbreviations = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const now = new Date();
+  let upcomingLessons: TodayLesson[] = [];
+  let upcomingDayLabel = 'Upcoming lessons';
+  for (let offset = 0; offset < 7; offset += 1) {
+    const date = new Date(now);
+    date.setDate(now.getDate() + offset);
+    const dayName = dayNames[date.getDay()];
+    const dayLessons = allLessons
+      .filter((lesson) => lesson.day.toLowerCase().startsWith(dayAbbreviations[date.getDay()].toLowerCase()))
+      .sort((a, b) => a.time.localeCompare(b.time));
+    if (dayLessons.length) {
+      upcomingLessons = dayLessons;
+      upcomingDayLabel = offset === 0 ? 'Today' : offset === 1 ? 'Tomorrow' : dayName;
+      break;
+    }
+  }
+  const unconfirmedLessons = upcomingLessons.filter((l) => l.status === 'not_confirmed');
+  const lecturerUnits = classes.flatMap((cls) =>
+    cls.units
+      .filter((unit) => unit.inviteStatus === 'accepted')
+      .map((unit) => ({ unit, university: cls.university }))
+  );
+  const unitIds = lecturerUnits.map(({ unit }) => unit.id);
+  const [pendingInv, unreadAl, assignmentRows, subRows] = await Promise.all([
+    currentUser
+      ? db.getFirstAsync<{ cnt: number }>(
         `SELECT COUNT(*) AS cnt FROM lecturer_invites li
          JOIN units u ON u.id = li.unit_id
          WHERE li.status = 'pending'
@@ -257,33 +393,28 @@ export async function fetchLecturerHomeSummary(): Promise<LecturerHomeSummary> {
              (li.lecturer_user_id IS NULL AND lower(u.invited_email) = lower(?)))`,
         currentUser.id, currentUser.email
       )
-    : null;
-  const unreadAl = await db.getFirstAsync<{ cnt: number }>(
-    `SELECT COUNT(*) AS cnt FROM alerts
-     WHERE read = 0 AND recipient_user_id = ?`,
-    currentUser?.id || ''
-  );
-
-  const lecturerUnits = classes.flatMap((cls) =>
-    cls.units
-      .filter((unit) => unit.inviteStatus === 'accepted')
-      .map((unit) => ({ unit, university: cls.university }))
-  );
-  const unitIds = lecturerUnits.map(({ unit }) => unit.id);
-  const assignmentRows = unitIds.length > 0
-    ? await db.getAllAsync<any>(
+      : Promise.resolve(null),
+    db.getFirstAsync<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM alerts
+       WHERE read = 0 AND recipient_user_id = ? AND type != 'invite'`,
+      currentUser?.id || ''
+    ),
+    unitIds.length > 0
+      ? db.getAllAsync<any>(
         `SELECT * FROM assignments WHERE unit_id IN (${unitIds.map(() => '?').join(', ')})
          ORDER BY due_date ASC`,
         ...unitIds
       )
-    : [];
-  const subRows = unitIds.length > 0
-    ? await db.getAllAsync<any>(
+      : Promise.resolve([]),
+    unitIds.length > 0
+      ? db.getAllAsync<any>(
         `SELECT * FROM submissions WHERE unit_id IN (${unitIds.map(() => '?').join(', ')})
          ORDER BY submitted_at DESC`,
         ...unitIds
       )
-    : [];
+      : Promise.resolve([]),
+  ]);
+  const pendingInvitesCount = prefetchedInviteCount ?? pendingInv?.cnt ?? 0;
   const universityUnitSubmissionCards = lecturerUnits.flatMap(({ unit, university }) => {
     const unitAssignments = assignmentRows.filter((assignment) => assignment.unit_id === unit.id);
     const unitSubmissions = subRows.filter((submission) => submission.unit_id === unit.id);
@@ -325,56 +456,134 @@ export async function fetchLecturerHomeSummary(): Promise<LecturerHomeSummary> {
   return {
     greeting: formatGreeting(),
     date: formatDateLabel(),
-    alertsCount: unreadAl?.cnt ?? 0,
-    pendingInvitesCount: pendingInv?.cnt ?? 0,
+    alertsCount: (unreadAl?.cnt ?? 0) + pendingInvitesCount,
+    pendingInvitesCount,
     unconfirmedLessons,
     todayLessons,
+    upcomingLessons,
+    upcomingDayLabel,
     universityUnitSubmissionCards,
   };
 }
 
 export async function fetchLecturerUnits(): Promise<LecturerUnitSummary[]> {
-  const db = await getDatabase();
-  const classes = await fetchMyClassDetails();
-  const list: LecturerUnitSummary[] = [];
+  return buildLecturerUnits(await fetchMyClassDetails());
+}
 
+export async function fetchCachedLecturerUnits(): Promise<LecturerUnitSummary[] | null> {
+  const classes = await fetchCachedMyClassDetails();
+  return classes ? buildLecturerUnits(classes) : null;
+}
+
+async function buildLecturerUnits(classes: ClassDetail[]): Promise<LecturerUnitSummary[]> {
+  const db = await getDatabase();
+  const acceptedUnits: Array<{ cls: ClassDetail; u: ClassUnit }> = [];
   for (const cls of classes) {
     for (const u of cls.units) {
-      if (u.inviteStatus !== 'accepted') continue;
-      const firstLesson = u.lessons[0];
-      const pendingRow = await db.getFirstAsync<{ cnt: number }>(
-        `SELECT COUNT(*) AS cnt FROM submissions WHERE unit_id = ? AND released = 0`,
-        u.id
-      );
-      const exRows = await db.getAllAsync<any>(`SELECT * FROM assessments WHERE unit_id = ?`, u.id);
-      list.push({
-        id: u.id,
-        code: u.code,
-        title: u.title,
-        description: u.description,
-        className: cls.name,
-        university: cls.university,
-        enrolledCount: u.enrolledCount,
-        nextLesson: firstLesson
-          ? `${firstLesson.day} · ${firstLesson.startTime}–${firstLesson.endTime} · ${firstLesson.venue}`
-          : 'No lessons set',
-        nextLessonStatus: firstLesson?.status || 'not_confirmed',
-        pendingSubmissions: pendingRow?.cnt ?? 0,
-        lessons: u.lessons,
-        resources: u.resources,
-        assessments: exRows.map(mapAssessmentRow),
-        topics: u.topics,
-        unitAnnouncements: u.unitAnnouncements,
-      });
+      if (u.inviteStatus === 'accepted') {
+        acceptedUnits.push({ cls, u });
+      }
     }
   }
-  return list;
+  if (acceptedUnits.length === 0) return [];
+
+  const unitIds = acceptedUnits.map(({ u }) => u.id);
+  const placeholders = unitIds.map(() => '?').join(', ');
+  const [pendingRows, assessmentRows] = await Promise.all([
+    db.getAllAsync<{ unit_id: string; cnt: number }>(
+      `SELECT unit_id, COUNT(*) AS cnt FROM submissions
+       WHERE unit_id IN (${placeholders}) AND released = 0
+       GROUP BY unit_id`,
+      ...unitIds
+    ),
+    db.getAllAsync<any>(
+      `SELECT * FROM assessments WHERE unit_id IN (${placeholders})`,
+      ...unitIds
+    ),
+  ]);
+
+  const pendingByUnit = new Map(pendingRows.map((r) => [r.unit_id, r.cnt]));
+  const assessmentsByUnit = new Map<string, Assessment[]>();
+  for (const row of assessmentRows) {
+    const list = assessmentsByUnit.get(row.unit_id) || [];
+    list.push(mapAssessmentRow(row));
+    assessmentsByUnit.set(row.unit_id, list);
+  }
+
+  return acceptedUnits.map(({ cls, u }) => {
+    const firstLesson = u.lessons[0];
+    return {
+      id: u.id,
+      code: u.code,
+      title: u.title,
+      description: u.description,
+      className: cls.name,
+      university: cls.university,
+      enrolledCount: u.enrolledCount,
+      nextLesson: firstLesson
+        ? `${firstLesson.day} · ${firstLesson.startTime}–${firstLesson.endTime} · ${firstLesson.venue}`
+        : 'No lessons set',
+      nextLessonStatus: firstLesson?.status || 'not_confirmed',
+      pendingSubmissions: pendingByUnit.get(u.id) ?? 0,
+      lessons: u.lessons,
+      resources: u.resources,
+      assessments: assessmentsByUnit.get(u.id) || [],
+      topics: u.topics,
+      unitAnnouncements: u.unitAnnouncements,
+    };
+  });
 }
 
 export async function fetchLecturerInvites(): Promise<LecturerInvite[]> {
   const db = await getDatabase();
   const account = await getActiveAccount(db);
   if (!account || account.role !== 'lecturer') return [];
+  if (!IS_DEV_TESTING) {
+    const { data: authData, error: authError } = await supabase.auth.getUser();
+    if (authError || !authData.user || authData.user.id !== account.id) {
+      throw new Error('Your signed-in account could not be verified. Sign in again.');
+    }
+    const { data: invites, error: invitesError } = await supabase
+      .from('class_unit_lecturer_invites')
+      .select('id, class_unit_id, created_at, status')
+      .eq('invited_email', account.email.trim().toLowerCase())
+      .eq('status', 'pending')
+      .order('created_at', { ascending: false });
+    if (invitesError) throw new Error('Could not load lecturer invitations from the server.');
+    if (!invites?.length) return [];
+    const unitIds = [...new Set(invites.map((invite) => invite.class_unit_id))];
+    const { data: units, error: unitsError } = await supabase
+      .from('class_units')
+      .select('id, class_id, code, title')
+      .in('id', unitIds);
+    if (unitsError) throw new Error('Could not load invited unit details.');
+    const unitById = new Map((units || []).map((unit) => [unit.id, unit]));
+    const classIds = [...new Set((units || []).map((unit) => unit.class_id))];
+    const { data: classes, error: classesError } = classIds.length
+      ? await supabase
+          .from('classes')
+          .select('id, name, university, rep_name')
+          .in('id', classIds)
+      : { data: [], error: null };
+    if (classesError) throw new Error('Could not load invitation class details.');
+    const classById = new Map((classes || []).map((classRow) => [classRow.id, classRow]));
+    return invites.flatMap((invite) => {
+      const unit = unitById.get(invite.class_unit_id);
+      const classRow = unit ? classById.get(unit.class_id) : null;
+      if (!unit || !classRow) return [];
+      return [{
+        id: invite.id,
+        unitId: unit.id,
+        unitCode: unit.code,
+        unitTitle: unit.title,
+        className: classRow.name,
+        university: classRow.university,
+        invitedBy: classRow.rep_name,
+        invitedAt: invite.created_at,
+        status: invite.status,
+      }];
+    });
+  }
   const rows = await db.getAllAsync<any>(
     `SELECT li.* FROM lecturer_invites li
      JOIN units u ON u.id = li.unit_id
@@ -404,6 +613,25 @@ export async function respondToLecturerInvite(
   const db = await getDatabase();
   const account = await getActiveAccount(db);
   if (!account || account.role !== 'lecturer') throw new Error('Sign in with a lecturer account.');
+  if (!IS_DEV_TESTING) {
+    const { data: authData, error: authError } = await supabase.auth.getUser();
+    if (authError || !authData.user || authData.user.id !== account.id) {
+      throw new Error('Your signed-in account could not be verified. Sign in again.');
+    }
+    const { data, error } = await supabase.rpc('respond_to_class_unit_invite', {
+      p_invite_id: inviteId,
+      p_accept: accept,
+    });
+    if (error || !data || typeof data !== 'object') {
+      throw new Error(error?.message || 'Could not respond to the lecturer invitation.');
+    }
+    const response = data as Record<string, unknown>;
+    if (response.status !== (accept ? 'accepted' : 'declined')) {
+      throw new Error('The server did not confirm the invitation response.');
+    }
+    if (accept) await fetchMyClassDetails();
+    return;
+  }
   const inv = await db.getFirstAsync<any>(
     `SELECT li.*, u.invited_email FROM lecturer_invites li
      JOIN units u ON u.id = li.unit_id
@@ -415,7 +643,7 @@ export async function respondToLecturerInvite(
   if (!inv) throw new Error('This invitation is not addressed to the signed-in lecturer account.');
 
   const status = accept ? 'accepted' : 'declined';
-  await db.withTransactionAsync(async () => {
+  await withSerializedTransaction(db, async () => {
     const updated = await db.runAsync(
       `UPDATE lecturer_invites SET status = ?, lecturer_user_id = ?
        WHERE id = ? AND status = 'pending'
@@ -473,6 +701,176 @@ export async function fetchLecturerUnitById(unitId: string): Promise<LecturerUni
   };
 }
 
+export type LecturerUnitWorkspaceData = {
+  unit: LecturerUnitSummary;
+  groupSets: UnitGroupSet[];
+  uniCapsules: Array<{
+    university: string;
+    assignments: Array<{ assignment: Assignment; submissions: SubmissionRecord[] }>;
+  }>;
+  roster: Array<{
+    id: string;
+    name: string;
+    regNo: string;
+    status: 'submitted' | 'graded' | 'pending';
+  }>;
+};
+
+async function buildLecturerUnitWorkspaceFromDetail(
+  db: Awaited<ReturnType<typeof getDatabase>>,
+  unitId: string,
+  detail: NonNullable<Awaited<ReturnType<typeof fetchLecturerUnitDetail>>>,
+): Promise<LecturerUnitWorkspaceData> {
+  const firstLesson = detail.unit.lessons[0];
+  const pendingSubmissions = detail.submissions.filter((s) => !s.released).length;
+  const summary: LecturerUnitSummary = {
+    id: detail.unit.id,
+    code: detail.unit.code,
+    title: detail.unit.title,
+    description: detail.unit.description,
+    className: detail.className,
+    university: detail.university,
+    enrolledCount: detail.unit.enrolledCount,
+    nextLesson: firstLesson
+      ? `${firstLesson.day} · ${firstLesson.startTime}–${firstLesson.endTime} · ${firstLesson.venue}`
+      : 'No lessons set',
+    nextLessonStatus: firstLesson?.status || 'not_confirmed',
+    pendingSubmissions,
+    lessons: detail.unit.lessons,
+    resources: detail.unit.resources,
+    assessments: detail.assessments,
+    topics: detail.unit.topics,
+    unitAnnouncements: detail.unit.unitAnnouncements,
+  };
+
+  const assignMap: Record<string, Assignment> = {};
+  for (const a of detail.assignments) {
+    assignMap[a.id] = a;
+  }
+
+  const uniMap: Record<
+    string,
+    Record<string, { assignment: Assignment; submissions: SubmissionRecord[] }>
+  > = {};
+  for (const sub of detail.submissions) {
+    if (!uniMap[sub.university]) uniMap[sub.university] = {};
+    if (!uniMap[sub.university][sub.assignmentId]) {
+      uniMap[sub.university][sub.assignmentId] = {
+        assignment: assignMap[sub.assignmentId] || {
+          id: sub.assignmentId,
+          unitId: sub.unitId,
+          unitCode: detail.unit.code,
+          title: sub.assignmentTitle,
+          type: sub.isGroup ? 'group' : 'individual',
+          dueDate: sub.submittedAt,
+          submitted: true,
+        },
+        submissions: [],
+      };
+    }
+    uniMap[sub.university][sub.assignmentId].submissions.push(sub);
+  }
+  const uniCapsules = Object.entries(uniMap).map(([university, byAssign]) => ({
+    university,
+    assignments: Object.values(byAssign),
+  }));
+
+  const unitRow = await db.getFirstAsync<{ class_id: string }>(
+    `SELECT class_id FROM units WHERE id = ?`,
+    unitId
+  );
+  const [members, exclusions] = unitRow
+    ? await Promise.all([
+        db.getAllAsync<{ id: string; name: string; reg_no: string }>(
+          `SELECT cm.id, cm.name, cm.reg_no
+           FROM class_members cm
+           JOIN unit_enrollments ue ON ue.member_id = cm.id
+           WHERE cm.class_id = ? AND ue.unit_id = ?
+           ORDER BY cm.name ASC`,
+          unitRow.class_id,
+          unitId,
+        ),
+        db.getAllAsync<{ member_id: string }>(
+          `SELECT member_id FROM unit_exclusions WHERE unit_id = ?`,
+          unitId
+        ),
+      ])
+    : [[], []];
+  const excludedSet = new Set(exclusions.map((e) => e.member_id));
+  const roster = members
+    .filter((m) => !excludedSet.has(m.id))
+    .map((m) => {
+      const match = detail.submissions.find((s) =>
+        String(s.studentOrGroupName).toLowerCase().includes(String(m.name).toLowerCase())
+      );
+      const status: 'pending' | 'submitted' | 'graded' = match
+        ? match.released
+          ? 'graded'
+          : 'submitted'
+        : 'pending';
+      return {
+        id: m.id,
+        name: m.name,
+        regNo: m.reg_no,
+        status,
+      };
+    });
+
+  return {
+    unit: summary,
+    groupSets: detail.groupSets,
+    uniCapsules,
+    roster,
+  };
+}
+
+export async function fetchCachedLecturerUnitWorkspace(
+  unitId: string,
+): Promise<LecturerUnitWorkspaceData | null> {
+  const db = await getDatabase();
+  await assertLecturerUnitAccess(db, unitId);
+  const unitRow = await db.getFirstAsync<{ class_id: string }>(
+    `SELECT class_id FROM units WHERE id = ?`,
+    unitId
+  );
+  if (!unitRow) return null;
+  const cls = await hydrateClassDetail(unitRow.class_id, { cachedOnly: true });
+  const unit = cls?.units.find((u) => u.id === unitId);
+  if (!cls || !unit) return null;
+
+  const [aRows, exRows, gsRows, subRows] = await Promise.all([
+    db.getAllAsync<any>(`SELECT * FROM assignments WHERE unit_id = ? ORDER BY due_date ASC`, unitId),
+    db.getAllAsync<any>(`SELECT * FROM assessments WHERE unit_id = ?`, unitId),
+    db.getAllAsync<any>(`SELECT * FROM unit_group_sets WHERE unit_id = ?`, unitId),
+    db.getAllAsync<any>(`SELECT * FROM submissions WHERE unit_id = ? ORDER BY submitted_at DESC`, unitId),
+  ]);
+
+  return buildLecturerUnitWorkspaceFromDetail(db, unitId, {
+    unit,
+    className: cls.name,
+    university: cls.university,
+    assignments: aRows.map(mapAssignmentRow),
+    assessments: exRows.map(mapAssessmentRow),
+    groupSets: gsRows.map((g) => ({
+      id: g.id,
+      unitId: g.unit_id,
+      name: g.name,
+      published: !!g.published,
+      groups: JSON.parse(g.groups_json || '[]'),
+    })),
+    submissions: subRows.map(mapSubmissionRow),
+  });
+}
+
+export async function fetchLecturerUnitWorkspace(
+  unitId: string,
+): Promise<LecturerUnitWorkspaceData | null> {
+  const db = await getDatabase();
+  const detail = await fetchLecturerUnitDetail(unitId);
+  if (!detail) return null;
+  return buildLecturerUnitWorkspaceFromDetail(db, unitId, detail);
+}
+
 export async function fetchUnitGroupSets(unitId: string): Promise<UnitGroupSet[]> {
   const detail = await fetchLecturerUnitDetail(unitId);
   return detail?.groupSets || [];
@@ -484,8 +882,8 @@ export async function updateLessonStatusByLecturer(
   status: LessonStatus,
   venue: string,
   note?: string
-): Promise<void> {
-  await confirmLecturerLesson(unitId, lessonId, {
+): Promise<boolean> {
+  return confirmLecturerLesson(unitId, lessonId, {
     status,
     venue,
     statusNote: note,
@@ -503,12 +901,17 @@ export async function fetchLecturerUnitDetail(unitId: string): Promise<{
 } | null> {
   const db = await getDatabase();
   await assertLecturerUnitAccess(db, unitId);
-  const ws = await fetchStudentUnitWorkspace(unitId);
+  if (!IS_DEV_TESTING) {
+    try { await syncRemoteUnitSubmissions(unitId); } catch (error) {
+      console.warn('Could not refresh shared submissions:', error);
+    }
+  }
+  const ws = await fetchStudentUnitWorkspace(unitId, true);
   if (!ws) return null;
 
   const gsRows = await db.getAllAsync<any>(`SELECT * FROM unit_group_sets WHERE unit_id = ?`, unitId);
   const subRows = await db.getAllAsync<any>(
-    `SELECT * FROM submissions WHERE unit_id = ? ORDER BY submitted_at DESC`,
+    `SELECT * FROM submissions WHERE unit_id = ? AND sync_status = 'submitted' ORDER BY submitted_at DESC`,
     unitId
   );
 
@@ -534,50 +937,112 @@ export async function fetchLecturerUnitDetail(unitId: string): Promise<{
 export async function addLecturerPdfResource(
   unitId: string,
   fileName: string,
-  fileSize?: string,
   fileUri?: string,
-  category?: UnitResource['category']
-): Promise<void> {
+  category: UnitResource['category'] = 'Notes',
+  providedMimeType?: string | null,
+  providedFileSize?: number | null,
+): Promise<string> {
   const db = await getDatabase();
-  await assertLecturerUnitAccess(db, unitId);
-  const unit = await db.getFirstAsync<any>(`SELECT code FROM units WHERE id = ?`, unitId);
-  if (!unit) throw new Error('Unit not found.');
+  const lecturer = await assertLecturerUnitAccess(db, unitId);
+  if (!fileUri) throw new Error('Select a document before uploading.');
+
+  const allowedMimeTypes = new Set([
+    'application/pdf',
+    'application/msword',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'application/vnd.ms-powerpoint',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'image/jpeg',
+    'image/png',
+  ]);
+  const extension = fileName.split('.').pop()?.toLowerCase();
+  const mimeByExtension: Record<string, string> = {
+    pdf: 'application/pdf',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+  };
+  const mimeType = providedMimeType && allowedMimeTypes.has(providedMimeType)
+    ? providedMimeType
+    : mimeByExtension[extension || ''];
+  if (!mimeType) throw new Error('Choose a PDF, Word, PowerPoint, JPG, or PNG file.');
+  if (providedFileSize && providedFileSize > 20 * 1024 * 1024) {
+    throw new Error('Documents must be 20 MB or smaller.');
+  }
+
+  const response = await fetch(fileUri);
+  if (!response.ok) throw new Error('Could not read the selected document. Please select it again.');
+  const file = await response.arrayBuffer();
+  const fileSizeBytes = file.byteLength > 0 ? file.byteLength : providedFileSize || 0;
+  if (!fileSizeBytes || fileSizeBytes <= 0) throw new Error('The selected document is empty.');
+  if (fileSizeBytes > 20 * 1024 * 1024) throw new Error('Documents must be 20 MB or smaller.');
 
   const today = new Date().toISOString().slice(0, 10);
-  const now = new Date().toISOString();
+  const resourceId = Crypto.randomUUID();
+  const storagePath = `${unitId}/${resourceId}`;
+  const { error: uploadError } = await supabase.storage
+    .from('unit-resources')
+    .upload(storagePath, file, { contentType: mimeType, upsert: false });
+  if (uploadError) {
+    throw new Error(uploadError.message || 'The document upload failed.');
+  }
 
-  await db.withTransactionAsync(async () => {
-    await db.runAsync(
-      `INSERT INTO unit_resources (id, unit_id, title, file_name, file_size, file_uri, category, uploaded_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      Crypto.randomUUID(), unitId, fileName, fileName, fileSize || null, fileUri || null,
-      category || 'Notes', today
-    );
-
-    const recipients = await db.getAllAsync<{ user_id: string }>(
-      `SELECT cm.user_id FROM unit_enrollments ue
-       JOIN class_members cm ON cm.id = ue.member_id
-       WHERE ue.unit_id = ? AND cm.user_id IS NOT NULL`,
-      unitId
-    );
-    for (const recipient of recipients) {
-      await db.runAsync(
-        `INSERT INTO alerts
-           (id, unit_id, recipient_user_id, title, body, created_at, read, type)
-         VALUES (?, ?, ?, ?, ?, ?, 0, 'resource')`,
-        Crypto.randomUUID(), unitId, recipient.user_id,
-        `New Notes in ${unit.code}`, `Uploaded ${fileName}`, now
-      );
-    }
-
-    await enqueueOutbox(db, {
-      entityType: 'unit_resource',
-      entityId: unitId,
-      operation: 'create',
-      payload: { unitId, fileName },
-    });
+  const { error: metadataError } = await supabase.from('class_unit_resources').insert({
+    id: resourceId,
+    class_unit_id: unitId,
+    title: fileName,
+    file_name: fileName,
+    file_size_bytes: fileSizeBytes,
+    mime_type: mimeType,
+    category,
+    storage_path: storagePath,
+    uploaded_by: lecturer.id,
   });
+  if (metadataError) {
+    await supabase.storage.from('unit-resources').remove([storagePath]);
+    throw new Error(metadataError.message || 'The document uploaded, but its resource record could not be saved.');
+  }
 
+  try {
+    await db.runAsync(
+      `INSERT INTO unit_resources
+         (id, unit_id, title, file_name, file_size, file_uri, category, uploaded_at,
+          storage_path, mime_type, file_size_bytes)
+       VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+      resourceId,
+      unitId,
+      fileName,
+      fileName,
+      `${Math.max(1, Math.round(fileSizeBytes / 1024))} KB`,
+      category,
+      today,
+      storagePath,
+      mimeType,
+      fileSizeBytes,
+    );
+  } catch {
+    // The server copy is authoritative; the next sync can refill the local cache.
+  }
+  return resourceId;
+}
+
+export async function createUnitResourceSignedUrl(resourceId: string): Promise<string> {
+  const db = await getDatabase();
+  const resource = await db.getFirstAsync<{ unit_id: string; storage_path: string | null }>(
+    `SELECT unit_id, storage_path FROM unit_resources WHERE id = ?`,
+    resourceId,
+  );
+  if (!resource?.storage_path) throw new Error('This resource is not available in private storage.');
+  await assertUnitAccess(db, resource.unit_id);
+  const { data, error } = await supabase.storage
+    .from('unit-resources')
+    .createSignedUrl(resource.storage_path, 60);
+  if (error || !data?.signedUrl) throw new Error(error?.message || 'Could not open this resource.');
+  return data.signedUrl;
 }
 
 export async function addLecturerTopic(
@@ -612,7 +1077,7 @@ export async function moveLecturerTopic(
   const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
   if (idx < 0 || swapIdx < 0 || swapIdx >= rows.length) return;
 
-  await db.withTransactionAsync(async () => {
+  await withSerializedTransaction(db, async () => {
     await db.runAsync(`UPDATE topics SET sort_order = ? WHERE id = ?`, swapIdx, rows[idx].id);
     await db.runAsync(`UPDATE topics SET sort_order = ? WHERE id = ?`, idx, rows[swapIdx].id);
   });
@@ -630,7 +1095,7 @@ export async function updateLecturerLesson(
     onlineLink?: string;
     statusNote?: string;
   }
-): Promise<void> {
+): Promise<boolean> {
   const db = await getDatabase();
   const account = await assertLecturerUnitAccess(db, unitId);
   const lesson = await db.getFirstAsync<any>(
@@ -640,8 +1105,57 @@ export async function updateLecturerLesson(
   const unit = await db.getFirstAsync<any>(`SELECT code FROM units WHERE id = ?`, unitId);
   if (!lesson || !unit) throw new Error('Lesson not found in this unit.');
 
+  if (!IS_DEV_TESTING) {
+    const nextDay = updates.day ?? lesson.day;
+    const nextStartTime = updates.startTime ?? lesson.start_time;
+    const nextEndTime = updates.endTime ?? lesson.end_time;
+    const nextVenue = updates.venue ?? lesson.venue;
+    const nextStatus = updates.status ?? lesson.status;
+    const nextOnlineLink = updates.onlineLink !== undefined ? updates.onlineLink : lesson.online_link;
+    const nextStatusNote = updates.statusNote !== undefined ? updates.statusNote : lesson.status_note;
+    const rpcStartTime = formatRpcTime(nextStartTime);
+    const rpcEndTime = formatRpcTime(nextEndTime);
+    const { error } = await supabase.rpc('update_class_unit_lesson', {
+      p_class_unit_id: unitId,
+      p_lesson_id: lessonId,
+      p_day: nextDay,
+      p_start_time: rpcStartTime,
+      p_end_time: rpcEndTime,
+      p_venue: nextVenue,
+      p_status: nextStatus,
+      p_online_link: nextOnlineLink || null,
+      p_status_note: nextStatusNote || null,
+    });
+    if (error) throw new Error(error.message || 'Could not update the lesson on the server.');
+    try {
+      await db.runAsync(
+        `UPDATE lessons
+         SET day = ?, start_time = ?, end_time = ?, venue = ?, status = ?,
+             online_link = ?, status_note = ?, updated_at = ?
+         WHERE id = ? AND unit_id = ?`,
+        nextDay,
+        nextStartTime,
+        nextEndTime,
+        nextVenue.trim(),
+        nextStatus,
+        nextOnlineLink?.trim() || null,
+        nextStatusNote?.trim() || null,
+        new Date().toISOString(),
+        lessonId,
+        unitId,
+      );
+      return true;
+    } catch (cacheError) {
+      console.error(
+        'The server saved the lesson, but the local lesson cache could not be updated:',
+        cacheError,
+      );
+      return false;
+    }
+  }
+
   const now = new Date().toISOString();
-  await db.withTransactionAsync(async () => {
+  await withSerializedTransaction(db, async () => {
     await db.runAsync(
       `UPDATE lessons SET day = ?, start_time = ?, end_time = ?, venue = ?, status = ?, online_link = ?, status_note = ?, updated_at = ?
        WHERE id = ? AND unit_id = ?`,
@@ -664,6 +1178,7 @@ export async function updateLecturerLesson(
       now
     );
   });
+  return true;
 }
 
 export async function confirmLecturerLesson(
@@ -675,8 +1190,9 @@ export async function confirmLecturerLesson(
     onlineLink?: string;
     statusNote?: string;
   }
-): Promise<void> {
-  await updateLecturerLesson(unitId, lessonId, payload);
+): Promise<boolean> {
+  const cacheUpdated = await updateLecturerLesson(unitId, lessonId, payload);
+  if (!IS_DEV_TESTING) return cacheUpdated;
   const db = await getDatabase();
   await assertLecturerUnitAccess(db, unitId);
   const unit = await db.getFirstAsync<any>(`SELECT code FROM units WHERE id = ?`, unitId);
@@ -699,6 +1215,7 @@ export async function confirmLecturerLesson(
       now
     );
   }
+  return cacheUpdated;
 }
 
 export async function postLecturerUnitAnnouncement(
@@ -710,10 +1227,20 @@ export async function postLecturerUnitAnnouncement(
   const account = await assertLecturerUnitAccess(db, unitId);
   const unit = await db.getFirstAsync<any>(`SELECT code FROM units WHERE id = ?`, unitId);
   if (!unit) throw new Error('Unit not found.');
+  if (!IS_DEV_TESTING) {
+    const { error } = await supabase.rpc('post_class_unit_announcement', {
+      p_class_unit_id: unitId,
+      p_title: title.trim(),
+      p_body: body.trim(),
+    });
+    if (error) throw new Error(error.message || 'Could not post the unit announcement.');
+    await fetchMyClassDetails();
+    return;
+  }
   const now = new Date().toISOString();
   const id = Crypto.randomUUID();
 
-  await db.withTransactionAsync(async () => {
+  await withSerializedTransaction(db, async () => {
     await db.runAsync(
       `INSERT INTO unit_announcements (id, unit_id, title, body, author, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
       id, unitId, title.trim(), body.trim(), account.name, now
@@ -751,6 +1278,7 @@ export async function setLecturerAssessmentDate(
     unitId, type
   );
   const now = new Date().toISOString();
+  const assessmentId = existing?.id || Crypto.randomUUID();
   if (existing) {
     await db.runAsync(
       `UPDATE assessments SET date = ?, venue = ?, status = 'upcoming' WHERE id = ?`,
@@ -760,7 +1288,7 @@ export async function setLecturerAssessmentDate(
     await db.runAsync(
       `INSERT INTO assessments (id, unit_id, unit_code, unit_name, type, date, venue, status)
        VALUES (?, ?, ?, ?, ?, ?, ?, 'upcoming')`,
-      Crypto.randomUUID(), unitId, unit.code, unit.title, type, date, venue
+      assessmentId, unitId, unit.code, unit.title, type, date, venue
     );
   }
   const recipients = await db.getAllAsync<{ user_id: string }>(
@@ -773,11 +1301,34 @@ export async function setLecturerAssessmentDate(
     await db.runAsync(
       `INSERT INTO alerts
          (id, unit_id, recipient_user_id, title, body, created_at, read, type)
-       VALUES (?, ?, ?, ?, ?, ?, 0, 'assignment')`,
+       VALUES (?, ?, ?, ?, ?, ?, 0, 'assessment')`,
       Crypto.randomUUID(), unitId, recipient.user_id,
       `${unit.code} ${type} scheduled`,
       `${type} date and venue have been updated.`, now
     );
+  }
+  await enqueueOutbox(db, {
+    entityType: 'assessment',
+    entityId: assessmentId,
+    operation: 'schedule',
+    idempotencyKey: `assessment:${assessmentId}:${date}:${venue}`,
+    payload: {
+      unitId,
+      assessmentId,
+      title: `${unit.code} ${type} scheduled`,
+      body: `${new Date(date).toLocaleString()} · ${venue || 'Venue not set'}`,
+    },
+  });
+  if (!IS_DEV_TESTING) {
+    const { error } = await supabase.rpc('publish_unit_work_notification', {
+      p_class_unit_id: unitId,
+      p_event: 'assessment',
+      p_entity_id: assessmentId,
+      p_title: `${unit.code} ${type} scheduled`,
+      p_body: `${new Date(date).toLocaleString()} · ${venue || 'Venue not set'}`,
+      p_recipient_user_ids: [],
+    });
+    if (error) console.warn('Could not publish assessment alert:', error.message);
   }
 }
 

@@ -15,37 +15,24 @@ const nativeSecureStore = Platform.OS === 'ios' || Platform.OS === 'android';
 
 const ExpoSecureStoreAdapter = {
   getItem: async (key: string) => {
-    try {
-      if (nativeSecureStore) {
-        return await SecureStore.getItemAsync(key);
-      }
-      return await AsyncStorage.getItem(key);
-    } catch (error) {
-      console.warn('Auth storage read failed:', error);
-      return null;
+    if (nativeSecureStore) {
+      return await SecureStore.getItemAsync(key);
     }
+    return await AsyncStorage.getItem(key);
   },
   setItem: async (key: string, value: string) => {
-    try {
-      if (nativeSecureStore) {
-        await SecureStore.setItemAsync(key, value);
-        return;
-      }
-      await AsyncStorage.setItem(key, value);
-    } catch (error) {
-      console.warn('Auth storage write failed:', error);
+    if (nativeSecureStore) {
+      await SecureStore.setItemAsync(key, value);
+      return;
     }
+    await AsyncStorage.setItem(key, value);
   },
   removeItem: async (key: string) => {
-    try {
-      if (nativeSecureStore) {
-        await SecureStore.deleteItemAsync(key);
-        return;
-      }
-      await AsyncStorage.removeItem(key);
-    } catch (error) {
-      console.warn('Auth storage delete failed:', error);
+    if (nativeSecureStore) {
+      await SecureStore.deleteItemAsync(key);
+      return;
     }
+    await AsyncStorage.removeItem(key);
   },
 };
 
@@ -55,6 +42,7 @@ const supabaseConfig = {
     autoRefreshToken: true,
     persistSession: true,
     detectSessionInUrl: false,
+    flowType: 'pkce' as const,
   },
 };
 

@@ -11,11 +11,13 @@ import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useApi } from '../../context/ApiContext';
+import { useAuth } from '../../context/AuthContext';
+import { supabase } from '../../services/supabaseClient';
 import { realtime } from '../../services/realtimeMock';
 import LoadingIndicator from '../../components/ui/LoadingIndicator';
 import type { AlertItem } from '../../services/apiClient';
 
-const alertIcon: Record<AlertItem['type'], keyof typeof Ionicons.glyphMap> = {
+const alertIcon: Partial<Record<AlertItem['type'], keyof typeof Ionicons.glyphMap>> = {
   lesson_change: 'calendar-outline',
   announcement: 'megaphone-outline',
   assignment: 'document-text-outline',
@@ -23,16 +25,32 @@ const alertIcon: Record<AlertItem['type'], keyof typeof Ionicons.glyphMap> = {
   assessment: 'school-outline',
   resource: 'folder-open-outline',
   system: 'notifications-outline',
+  invite: 'mail-unread-outline',
+  submission: 'document-text-outline',
+  grade: 'school-outline',
 };
 
 export default function AlertsScreen() {
   const api = useApi();
   const router = useRouter();
+  const { user } = useAuth();
   const [alerts, setAlerts] = useState<AlertItem[] | null>(null);
 
   useEffect(() => {
     api.fetchAlerts().then(setAlerts);
   }, []);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    const channel = supabase
+      .channel(`student-notifications-${user.id}`)
+      .on('postgres_changes', {
+        event: '*', schema: 'public', table: 'user_notifications',
+        filter: `recipient_user_id=eq.${user.id}`,
+      }, () => { void api.fetchAlerts().then(setAlerts); })
+      .subscribe();
+    return () => { void supabase.removeChannel(channel); };
+  }, [api, user?.id]);
 
   useEffect(() => {
     const handler = (newAlert: AlertItem) => {

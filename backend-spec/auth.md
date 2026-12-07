@@ -1,4 +1,4 @@
-# Skola Auth & Anti-Fraud Class Rep Onboarding Specification
+5555555# Skola Auth & Anti-Fraud Class Rep Onboarding Specification
 
 ## 1. Entry Paths (Welcome Screen)
 The welcome screen presents **only two** primary entry points:
@@ -30,3 +30,12 @@ Controlled by `EXPO_PUBLIC_APP_ENV` in `config/env.ts`:
 
 ## 5. Lecturer Cross-University Account
 Lecturers hold a single global account (`role = 'lecturer'`) and join individual units across universities only via accepted invitations (`unit_invitations` / `unit_staff`).
+
+## 6. Lecturer Google Signup & Activation
+- Lecturer chooses the Lecturer entry and signs in with Google before any code is requested. The backend role lookup immediately routes an existing lecturer to the lecturer workspace.
+- A new lecturer enters a one-time code only after OAuth. `redeem_lecturer_access_code(p_code)` uses the authenticated Supabase user and confirmed Google email; the client cannot provide the identity or role.
+- Each code must first be assigned to the lecturer's normalized email with the service-role-only `assign_lecturer_access_code(p_code, p_assigned_email)` operation. Unassigned legacy codes remain unassigned and cannot be redeemed.
+- Redemption validates the SHA-256 hash, recipient, expiry, revocation and prior redemption, then atomically writes the redemption record and lecturer role. Repeating activation for an already activated lecturer is idempotent.
+- `get_my_app_role()` reports the backend role. `claim_student_role()` remains a separate student-only role-claim RPC; neither role is accepted from a frontend-supplied value.
+- The tracked corrective migrations are `supabase/migrations/20261204013604_lecturer_auth_redesign.sql` and `supabase/migrations/20261204013824_lecturer_auth_constraints_cleanup.sql`. They are applied to Development only; do not apply them to Production.
+- `supabase/migrations/20261204014808_remove_lecturer_code_oracle.sql` removes the obsolete pre-OAuth public code-check RPC.

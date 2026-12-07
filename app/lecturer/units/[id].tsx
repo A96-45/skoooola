@@ -16,6 +16,8 @@ import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useApi } from '../../../context/ApiContext';
+import { supabase } from '../../../services/supabaseClient';
+import { openExternalDocument } from '../../../services/openExternalDocument';
 import LoadingIndicator from '../../../components/ui/LoadingIndicator';
 import type {
   Assessment,
@@ -62,9 +64,13 @@ export default function LecturerUnitWorkspace() {
     Array<{ id: string; name: string; regNo: string; status: 'submitted' | 'graded' | 'pending' }>
   >([]);
   const [rosterFilter, setRosterFilter] = useState<RosterFilter>('all');
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [checkingWorkspace, setCheckingWorkspace] = useState(true);
 
   // Topics & Notes
   const [resourceCategory, setResourceCategory] = useState<UnitResource['category']>('Notes');
+  const [resourceUploadProgress, setResourceUploadProgress] = useState<string | null>(null);
+  const [openingResourceId, setOpeningResourceId] = useState<string | null>(null);
 
   // Add Assignment Modal
   const [showAddAssignModal, setShowAddAssignModal] = useState(false);
@@ -72,12 +78,15 @@ export default function LecturerUnitWorkspace() {
   const [assignInstructions, setAssignInstructions] = useState('');
   const [assignType, setAssignType] = useState<'individual' | 'group'>('individual');
   const [assignDays, setAssignDays] = useState('');
+  const [assignMaxAttempts, setAssignMaxAttempts] = useState('1');
+  const [lateGraceHours, setLateGraceHours] = useState('0');
   const [groupSize, setGroupSize] = useState('');
-  const [taskDocNames, setTaskDocNames] = useState<string[]>([]);
+  const [taskDocs, setTaskDocs] = useState<Array<{
+    name: string; uri: string; mimeType?: string | null; size?: number;
+  }>>([]);
 
-  // Review & In-App Document Reader Modal
+  // Grade submission modal
   const [reviewTarget, setReviewTarget] = useState<SubmissionRecord | null>(null);
-  const [showInAppReader, setShowInAppReader] = useState(false);
   const [markInput, setMarkInput] = useState('');
   const [feedbackInput, setFeedbackInput] = useState('');
 
@@ -98,50 +107,137 @@ export default function LecturerUnitWorkspace() {
     }
   }, [flash]);
 
-  const load = useCallback(async () => {
-    if (!id) return;
-    const [data, sets, capsules, unitRoster] = await Promise.all([
-      api.fetchLecturerUnitById(id),
-      api.fetchUnitGroupSets(id),
-      api.fetchUnitSubmissionsByUniversity(id),
-      api.fetchUnitRosterForLecturer(id),
-    ]);
-    setUnit(data);
-    setGroupSets(sets);
-    setUniCapsules(capsules);
-    setRoster(unitRoster);
-  }, [api, id]);
+  const applyWorkspace = useCallback(
+    (data: Awaited<ReturnType<typeof api.fetchLecturerUnitWorkspace>>) => {
+      if (!data) return;
+      setUnit(data.unit);
+      setGroupSets(data.groupSets);
+      setUniCapsules(data.uniCapsules);
+      setRoster(data.roster);
+    },
+    []
+  );
+
+  const load = useCallback(
+    async (isActive: () => boolean = () => true) => {
+      if (!id) return;
+      setCheckingWorkspace(true);
+      setWorkspaceError(null);
+      try {
+        // Read the synchronized SQLite workspace only after checking current server access.
+        const workspace = await api.fetchLecturerUnitWorkspace(id);
+        if (workspace && isActive()) {
+          applyWorkspace(workspace);
+          setWorkspaceError(null);
+        } else if (isActive()) {
+          setUnit(null);
+          setGroupSets([]);
+          setUniCapsules([]);
+          setRoster([]);
+          setWorkspaceError('This unit is unavailable or you no longer have access.');
+        }
+      } catch {
+        if (isActive()) {
+          setUnit(null);
+          setGroupSets([]);
+          setUniCapsules([]);
+          setRoster([]);
+          setWorkspaceError('Could not load this unit. Check your connection and try again.');
+        }
+      } finally {
+        if (isActive()) setCheckingWorkspace(false);
+      }
+    },
+    [api, applyWorkspace, id]
+  );
 
   useFocusEffect(
     useCallback(() => {
-      load();
+      let active = true;
+      void load(() => active);
+      return () => {
+        active = false;
+      };
     }, [load])
   );
+
+  useEffect(() => {
+    if (!id) return;
+    const channel = supabase.channel(`unit-submissions-${id}`)
+      .on('postgres_changes', {
+        event: '*', schema: 'public', table: 'class_unit_submissions',
+        filter: `class_unit_id=eq.${id}`,
+      }, () => { void load(); })
+      .subscribe();
+    return () => { void supabase.removeChannel(channel); };
+  }, [id, load]);
 
   // Multiple PDF/file picker for Topics & Notes (auto-named)
   const handlePickAndSendPdf = async () => {
     if (!unit) return;
+    let uploaded = 0;
     try {
       const result = await DocumentPicker.getDocumentAsync({
-        type: ['application/pdf', '*/*'],
+        type: [
+          'application/pdf',
+          'application/msword',
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'application/vnd.ms-powerpoint',
+          'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+          'image/jpeg',
+          'image/png',
+        ],
         multiple: true,
         copyToCacheDirectory: true,
       });
       if (result.canceled || !result.assets || result.assets.length === 0) return;
 
-      for (const asset of result.assets) {
+      for (const [index, asset] of result.assets.entries()) {
         const fileName = asset.name || 'Document';
-        const sizeKb = asset.size ? `${Math.max(1, Math.round(asset.size / 1024))} KB` : undefined;
-        await api.addLecturerPdfResource(unit.id, fileName, sizeKb, asset.uri, resourceCategory);
+        setResourceUploadProgress(`Uploading ${index + 1} of ${result.assets.length}: ${fileName}`);
+        await api.addLecturerPdfResource(
+          unit.id,
+          fileName,
+          asset.uri,
+          resourceCategory,
+          asset.mimeType,
+          asset.size,
+        );
+        uploaded += 1;
       }
 
       await load();
       Alert.alert(
-        'Sent to Unit',
-        `${result.assets.length} file(s) added to ${unit.code} and sent to ${unit.enrolledCount} students.`
+        'Resources Uploaded',
+        `${uploaded} file(s) are now available in ${unit.code}.`
       );
-    } catch {
-      Alert.alert('File Picker Error', 'Could not pick files. Please try again.');
+    } catch (error) {
+      Alert.alert(
+        'Upload Incomplete',
+        `${uploaded > 0 ? `${uploaded} file(s) uploaded successfully. ` : ''}${
+          error instanceof Error ? error.message : 'Could not upload the selected document.'
+        }`,
+      );
+    } finally {
+      setResourceUploadProgress(null);
+    }
+  };
+
+  const handleOpenUnitResource = async (resource: UnitResource) => {
+    setOpeningResourceId(resource.id);
+    try {
+      const url = resource.storagePath
+        ? await api.createUnitResourceSignedUrl(resource.id)
+        : resource.fileUri;
+      if (!url) throw new Error('This resource is not available in private storage yet.');
+      await Linking.openURL(url);
+    } catch (error) {
+      Alert.alert(
+        'Could Not Open Resource',
+        error instanceof Error ? error.message : 'Check your connection and try again.',
+      );
+    } finally {
+      setOpeningResourceId(null);
     }
   };
 
@@ -154,8 +250,13 @@ export default function LecturerUnitWorkspace() {
         copyToCacheDirectory: true,
       });
       if (result.canceled || !result.assets || result.assets.length === 0) return;
-      const names = result.assets.map((a) => a.name || 'Task document');
-      setTaskDocNames((prev) => [...prev, ...names]);
+      const docs = result.assets.map((asset) => ({
+        name: asset.name || 'Task document',
+        uri: asset.uri,
+        mimeType: asset.mimeType,
+        size: asset.size,
+      }));
+      setTaskDocs((previous) => [...previous, ...docs]);
     } catch {
       Alert.alert('File Picker Error', 'Could not pick task documents.');
     }
@@ -176,15 +277,34 @@ export default function LecturerUnitWorkspace() {
       Alert.alert('Invalid Group Size', 'Enter at least two students per group.');
       return;
     }
+    const maxAttempts = Number(assignMaxAttempts);
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 10) {
+      Alert.alert('Invalid Attempts', 'Choose between one and ten allowed attempts.');
+      return;
+    }
+    const parsedLateGrace = Number(lateGraceHours);
+    if (!Number.isInteger(parsedLateGrace) || parsedLateGrace < 0 || parsedLateGrace > 168) {
+      Alert.alert('Invalid Late Window', 'Enter zero to 168 hours after the deadline.');
+      return;
+    }
+    let syncedToStudents = true;
     try {
-      await api.createAssignmentWithAutoGroups({
+      const uploadedTaskDocs = await Promise.all(taskDocs.map(async (doc) => ({
+        name: doc.name,
+        uri: await api.addLecturerPdfResource(
+          unit.id, doc.name, doc.uri, 'Notes', doc.mimeType, doc.size,
+        ),
+      })));
+      syncedToStudents = await api.createAssignmentWithAutoGroups({
         unitId: unit.id,
         title: assignTitle,
         instructions: assignInstructions,
         type: assignType,
         daysUntilDue,
+        maxAttempts,
+        lateGraceHours: parsedLateGrace,
         groupSize: assignType === 'group' ? parsedGroupSize : undefined,
-        taskDocNames: assignType === 'group' ? taskDocNames : undefined,
+        taskDocs: uploadedTaskDocs,
       });
     } catch (error) {
       Alert.alert('Could Not Publish', error instanceof Error ? error.message : 'Could not publish assignment.');
@@ -194,31 +314,37 @@ export default function LecturerUnitWorkspace() {
     setAssignTitle('');
     setAssignInstructions('');
     setAssignDays('');
+    setAssignMaxAttempts('1');
+    setLateGraceHours('0');
     setGroupSize('');
-    setTaskDocNames([]);
+    setTaskDocs([]);
     await load();
     Alert.alert(
-      'Assignment Published',
-      assignType === 'group'
-        ? `Students were automatically grouped into groups of ${groupSize} and task documents distributed randomly.`
-        : 'Individual assignment sent to all enrolled students.'
+      syncedToStudents ? 'Assignment Published' : 'Saved for Sync',
+      !syncedToStudents
+        ? 'The assignment is saved on this device and will sync to students when the connection is available.'
+        : assignType === 'group'
+          ? `Students were automatically grouped into groups of ${groupSize}. Attached documents are available with the assignment.`
+          : 'The individual assignment and attached documents are available to enrolled students.'
     );
   };
 
-  const handleOpenSubmission = async (s: SubmissionRecord) => {
-    await api.markSubmissionOpened(s.id);
-    setReviewTarget({ ...s, openedByLecturer: true });
-    setShowInAppReader(false);
+  const handleOpenSubmission = (s: SubmissionRecord) => {
+    setReviewTarget(s);
     setMarkInput(s.grade || '');
     setFeedbackInput(s.feedback || '');
-    await load();
   };
 
   const handleOpenExternalApp = async (s: SubmissionRecord) => {
     if (s.fileUri) {
-      const supported = await Linking.canOpenURL(s.fileUri);
-      if (supported) {
-        await Linking.openURL(s.fileUri);
+      try {
+        const url = s.fileUri.startsWith('submission://')
+          ? await api.createSubmissionSignedUrl(s.fileUri.slice('submission://'.length))
+          : s.fileUri;
+        await openExternalDocument(url);
+        return;
+      } catch (error) {
+        Alert.alert('Could Not Open Document', error instanceof Error ? error.message : 'This document could not be opened.');
         return;
       }
     }
@@ -274,10 +400,19 @@ export default function LecturerUnitWorkspace() {
     Alert.alert('Published', 'Unit announcement sent to enrolled students.');
   };
 
-  if (!unit) {
+  if (!unit || checkingWorkspace) {
     return (
       <SafeAreaView style={styles.loadingContainer}>
-        <LoadingIndicator />
+        {workspaceError ? (
+          <>
+            <Text style={styles.emptyText}>{workspaceError}</Text>
+            <TouchableOpacity style={styles.primaryBtn} onPress={() => void load()}>
+              <Text style={styles.primaryBtnText}>Retry</Text>
+            </TouchableOpacity>
+          </>
+        ) : (
+          <LoadingIndicator />
+        )}
       </SafeAreaView>
     );
   }
@@ -341,12 +476,12 @@ export default function LecturerUnitWorkspace() {
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
         {/* ── Tab 1 (Default): Topics & Notes (Multi-PDF Auto-Named) ── */}
         {activeTab === 'topics_notes' && (
-          <View style={styles.capsule}>
-            <Text style={styles.capsuleTitle}>
+          <View style={{ marginBottom: 20 }}>
+            <Text style={styles.resourceHeading}>
               Topics & Notes ({unit.resources.length})
             </Text>
             <Text style={styles.helperText}>
-              Select one or more PDF files. Files keep their original filenames and are sent immediately to all students in {unit.code}.
+              Select PDF, Word, PowerPoint, JPG, or PNG files up to 20 MB. Students enrolled in {unit.code} can open uploaded resources.
             </Text>
 
             <View style={styles.catRow}>
@@ -368,10 +503,16 @@ export default function LecturerUnitWorkspace() {
               ))}
             </View>
 
-            <TouchableOpacity style={styles.primaryBtn} onPress={handlePickAndSendPdf}>
+            <TouchableOpacity
+              style={styles.primaryBtn}
+              onPress={handlePickAndSendPdf}
+              disabled={!!resourceUploadProgress}
+            >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Ionicons name="document-attach-outline" size={18} color="#000" />
-                <Text style={styles.primaryBtnText}>Pick & Send PDF File(s)</Text>
+                <Text style={styles.primaryBtnText}>
+                  {resourceUploadProgress || 'Upload Learning Materials'}
+                </Text>
               </View>
             </TouchableOpacity>
 
@@ -380,7 +521,13 @@ export default function LecturerUnitWorkspace() {
                 <Text style={styles.emptyText}>No PDF notes uploaded yet.</Text>
               ) : (
                 unit.resources.map((r) => (
-                  <View key={r.id} style={styles.rowItem}>
+                  <TouchableOpacity
+                    key={r.id}
+                    style={styles.rowItem}
+                    onPress={() => void handleOpenUnitResource(r)}
+                    disabled={openingResourceId === r.id}
+                    activeOpacity={0.75}
+                  >
                     <Ionicons
                       name="document-text-outline"
                       size={20}
@@ -393,10 +540,12 @@ export default function LecturerUnitWorkspace() {
                         {r.category} {r.fileSize ? `· ${r.fileSize}` : ''} · {r.uploadedAt}
                       </Text>
                     </View>
-                    <View style={styles.sentBadge}>
-                      <Text style={styles.sentBadgeText}>SENT</Text>
-                    </View>
-                  </View>
+                    <Ionicons
+                      name={openingResourceId === r.id ? 'hourglass-outline' : 'download-outline'}
+                      size={17}
+                      color="#9ca3af"
+                    />
+                  </TouchableOpacity>
                 ))
               )}
             </View>
@@ -408,8 +557,7 @@ export default function LecturerUnitWorkspace() {
           <>
             <View style={styles.sectionHeaderRow}>
               <View>
-                <Text style={styles.sectionHeading}>Assignments & Submissions</Text>
-                <Text style={styles.sectionSub}>Grouped by university</Text>
+                <Text style={styles.sectionHeading}>Assignments</Text>
               </View>
               <TouchableOpacity
                 style={styles.addBtn}
@@ -421,7 +569,7 @@ export default function LecturerUnitWorkspace() {
             </View>
 
             {uniCapsules.length === 0 ? (
-              <View style={styles.capsule}>
+              <View style={styles.assignmentBlock}>
                 <Text style={styles.emptyText}>No assignments published yet. Tap + Add Assignment above.</Text>
               </View>
             ) : (
@@ -431,16 +579,9 @@ export default function LecturerUnitWorkspace() {
                   return (
                     <View
                       key={assignment.id}
-                      style={[
-                        styles.capsule,
-                        highlightCapsule && styles.capsuleFlashed,
-                      ]}
+                      style={styles.assignmentBlock}
                     >
                       <View style={styles.uniTopRow}>
-                        <View style={styles.uniPill}>
-                          <Ionicons name="school-outline" size={12} color="#818cf8" />
-                          <Text style={styles.uniPillText}>{uniGroup.university}</Text>
-                        </View>
                         <View
                           style={[
                             styles.countdownPill,
@@ -456,66 +597,70 @@ export default function LecturerUnitWorkspace() {
 
                       <Text style={styles.capsuleTitle}>{assignment.title}</Text>
                       {assignment.instructions && (
-                        <Text style={styles.instructionsText} numberOfLines={2}>
+                        <Text style={styles.instructionsText} numberOfLines={1}>
                           {assignment.instructions}
                         </Text>
                       )}
+                      {(assignment.taskDocs || []).map((document, index) => (
+                        <View
+                          key={`${document.uri || document.name}-${index}`}
+                          style={styles.taskDocumentRow}
+                        >
+                          <Ionicons name="document-text-outline" size={17} color="#9ca3af" />
+                          <Text style={styles.itemTitle} numberOfLines={1}>{document.name}</Text>
+                        </View>
+                      ))}
 
-                      <View style={[styles.rowItem, { borderBottomWidth: 0, paddingBottom: 4 }]}>
-                        <Text style={styles.itemSub}>
-                          {assignment.type.toUpperCase()} · {submissions.length} submission(s)
-                        </Text>
-                      </View>
+                      <Text style={styles.submissionCount}>
+                        {assignment.type === 'group' ? 'Group' : 'Individual'} · {submissions.length} {submissions.length === 1 ? 'submission' : 'submissions'}
+                      </Text>
 
                       {submissions.length === 0 ? (
-                        <Text style={styles.emptyText}>Awaiting student submissions...</Text>
+                        <Text style={styles.emptyText}>No submissions yet</Text>
                       ) : (
                         submissions.map((s) => {
-                          const stateBadge = s.released
-                            ? { label: `Graded · ${s.grade}`, color: '#4ade80' }
-                            : s.openedByLecturer
-                            ? { label: 'Opened · Grade', color: '#00ffd0' }
-                            : { label: 'Received', color: '#9ca3af' };
-
                           return (
-                            <TouchableOpacity
-                              key={s.id}
-                              style={[
-                                styles.submissionRow,
-                                s.openedByLecturer && !s.released && { borderColor: '#00ffd050' },
-                              ]}
-                              activeOpacity={0.75}
-                              onPress={() => handleOpenSubmission(s)}
-                            >
-                              <Ionicons
-                                name="document-text-outline"
-                                size={18}
-                                color={stateBadge.color}
-                                style={{ marginRight: 10 }}
-                              />
-                              <View style={{ flex: 1 }}>
-                                <Text style={styles.itemTitle}>{s.studentOrGroupName}</Text>
-                                <Text style={styles.itemSub}>
-                                  {s.documentName || s.contentNote}
-                                </Text>
-                              </View>
-                              <View
-                                style={[
-                                  styles.gradeBadge,
-                                  { backgroundColor: stateBadge.color + '20' },
-                                ]}
+                            <View key={s.id} style={styles.submissionDocumentRow}>
+                              <TouchableOpacity
+                                style={styles.submissionFileButton}
+                                activeOpacity={s.fileUri ? 0.72 : 1}
+                                disabled={!s.fileUri}
+                                onPress={() => void handleOpenExternalApp(s)}
+                                accessibilityRole={s.fileUri ? 'button' : undefined}
+                                accessibilityLabel={s.documentName ? `Open ${s.documentName}` : 'Submission document'}
                               >
-                                <Text
-                                  style={{
-                                    fontSize: 10,
-                                    fontWeight: '700',
-                                    color: stateBadge.color,
-                                  }}
-                                >
-                                  {stateBadge.label}
-                                </Text>
-                              </View>
-                            </TouchableOpacity>
+                                <View style={styles.submissionFileDetails}>
+                                  <Text style={styles.itemTitle} numberOfLines={1}>
+                                    {s.studentOrGroupName}
+                                  </Text>
+                                  <Text style={styles.itemSub} numberOfLines={1}>
+                                    Attempt {s.attemptNumber || 1} · {s.documentName || (s.contentNote ? 'Written submission' : 'Submitted document')} · {new Date(s.submittedAt).toLocaleDateString()}
+                                  </Text>
+                                  {s.offlineDelivery && (
+                                    <Text style={[styles.itemSub, { color: '#facc15' }]}>Received offline · check submission timing</Text>
+                                  )}
+                                  {s.lateSubmission && (
+                                    <Text style={[styles.itemSub, { color: '#fca5a5' }]}>Received after the deadline</Text>
+                                  )}
+                                  {s.released && (
+                                    <Text style={styles.submissionGradedText}>Graded · {s.grade || 'Released'}</Text>
+                                  )}
+                                </View>
+                              </TouchableOpacity>
+                              <TouchableOpacity
+                                style={styles.gradeActionButton}
+                                activeOpacity={0.75}
+                                onPress={() => handleOpenSubmission(s)}
+                                accessibilityRole="button"
+                                accessibilityLabel={s.released ? `Update grade for ${s.studentOrGroupName}` : `Grade ${s.studentOrGroupName}`}
+                              >
+                                <Ionicons
+                                  name={s.released ? 'create-outline' : 'clipboard-outline'}
+                                  size={20}
+                                  color="#00d6b2"
+                                />
+                              </TouchableOpacity>
+                            </View>
                           );
                         })
                       )}
@@ -530,10 +675,7 @@ export default function LecturerUnitWorkspace() {
         {/* ── Tab 3: Groups (Monitoring & Whole-Group Grading, No Discussion) ── */}
         {activeTab === 'groups' && (
           <View style={styles.capsule}>
-            <Text style={styles.capsuleTitle}>Group Monitoring</Text>
-            <Text style={styles.helperText}>
-              Groups are formed automatically when you create a Group Assignment. Monitor submissions and award a single group mark (distributed to each student).
-            </Text>
+            <Text style={styles.capsuleTitle}>Groups</Text>
 
             {groupSets.length === 0 ? (
               <Text style={styles.emptyText}>
@@ -569,9 +711,7 @@ export default function LecturerUnitWorkspace() {
                             <Text style={styles.awardBtnText}>
                               {sub.released
                                 ? `Graded (${sub.grade})`
-                                : sub.openedByLecturer
-                                ? 'Opened · Award'
-                                : 'Review & Award'}
+                                : 'Grade'}
                             </Text>
                           </TouchableOpacity>
                         ) : (
@@ -800,12 +940,50 @@ export default function LecturerUnitWorkspace() {
                 value={assignDays}
                 onChangeText={setAssignDays}
               />
+              <TextInput
+                style={styles.input}
+                placeholder="Maximum attempts (default 1)"
+                placeholderTextColor="#71717a"
+                keyboardType="number-pad"
+                value={assignMaxAttempts}
+                onChangeText={setAssignMaxAttempts}
+              />
+              <TextInput
+                style={styles.input}
+                placeholder="Late grace hours (0 = no late work)"
+                placeholderTextColor="#71717a"
+                keyboardType="number-pad"
+                value={lateGraceHours}
+                onChangeText={setLateGraceHours}
+              />
+              <Text style={styles.helperText}>
+                Each attempt is saved separately. The deadline applies to every attempt.
+              </Text>
+
+              <View style={styles.groupAutoBox}>
+                <Text style={styles.subHeading}>
+                  {assignType === 'group' ? 'Assignment documents' : 'Documents for students'}
+                </Text>
+                <TouchableOpacity style={styles.pickDocBtn} onPress={handlePickTaskDoc}>
+                  <Ionicons name="document-attach-outline" size={16} color="#00ffd0" />
+                  <Text style={styles.pickDocText}>Add documents ({taskDocs.length})</Text>
+                </TouchableOpacity>
+                {taskDocs.map((doc, idx) => (
+                  <View key={`${doc.name}-${idx}`} style={styles.taskDocumentRow}>
+                    <Ionicons name="document-text-outline" size={19} color="#e76f51" />
+                    <Text style={styles.taskPreview} numberOfLines={1}>{doc.name}</Text>
+                    <TouchableOpacity onPress={() => setTaskDocs((list) => list.filter((_, i) => i !== idx))}>
+                      <Ionicons name="close-circle-outline" size={18} color="#9ca3af" />
+                    </TouchableOpacity>
+                  </View>
+                ))}
+              </View>
 
               {assignType === 'group' && (
                 <View style={styles.groupAutoBox}>
                   <Text style={styles.subHeading}>Auto-Grouping & Task Distribution</Text>
                   <Text style={styles.helperText}>
-                    Enter students per group and pick all task PDFs. Skola randomly groups students and distributes tasks automatically.
+                    Skola randomly groups enrolled students and assigns the uploaded documents to this assignment.
                   </Text>
                   <TextInput
                     style={styles.input}
@@ -815,17 +993,7 @@ export default function LecturerUnitWorkspace() {
                     value={groupSize}
                     onChangeText={setGroupSize}
                   />
-                  <TouchableOpacity style={styles.pickDocBtn} onPress={handlePickTaskDoc}>
-                    <Ionicons name="document-attach-outline" size={16} color="#00ffd0" />
-                    <Text style={styles.pickDocText}>
-                      Add Task PDF(s) ({taskDocNames.length} added)
-                    </Text>
-                  </TouchableOpacity>
-                  {taskDocNames.map((doc, idx) => (
-                    <Text key={idx} style={styles.taskPreview}>
-                      • {doc}
-                    </Text>
-                  ))}
+
                 </View>
               )}
 
@@ -837,7 +1005,7 @@ export default function LecturerUnitWorkspace() {
         </View>
       </Modal>
 
-      {/* ── Modal: In-App Document Reader + Award Marks ── */}
+      {/* Grading */}
       <Modal
         visible={!!reviewTarget}
         animationType="fade"
@@ -847,71 +1015,34 @@ export default function LecturerUnitWorkspace() {
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>
-                {reviewTarget?.studentOrGroupName}
-              </Text>
+              <View style={{ flex: 1, paddingRight: 12 }}>
+                <Text style={styles.modalTitle}>Grade submission</Text>
+                <Text style={styles.itemSub} numberOfLines={1}>
+                  {reviewTarget?.studentOrGroupName} · {reviewTarget?.assignmentTitle}
+                </Text>
+              </View>
               <TouchableOpacity onPress={() => setReviewTarget(null)}>
                 <Ionicons name="close" size={22} color="#9ca3af" />
               </TouchableOpacity>
             </View>
-            <Text style={styles.uniPillText}>{reviewTarget?.university}</Text>
-            <Text style={styles.itemSub}>{reviewTarget?.assignmentTitle}</Text>
-            {reviewTarget?.membersSnapshot && (
-              <Text style={[styles.itemSub, { marginTop: 4 }]}>
-                Group members (mark sent to each): {reviewTarget.membersSnapshot.join(', ')}
-              </Text>
-            )}
 
-            <View style={styles.docPreviewBox}>
-              <Ionicons name="document-text-outline" size={22} color="#00ffd0" />
-              <View style={{ flex: 1 }}>
-                <Text style={styles.itemTitle}>
-                  {reviewTarget?.documentName || 'Submitted Document'}
-                </Text>
-                <Text style={styles.itemSub}>{reviewTarget?.contentNote}</Text>
+            {!!reviewTarget?.gradeHistory?.length && (
+              <View style={{ maxHeight: 128, marginBottom: 12 }}>
+                <Text style={styles.subHeading}>Grade history</Text>
+                <ScrollView nestedScrollEnabled>
+                  {reviewTarget.gradeHistory.map((entry) => (
+                    <Text key={entry.version} style={styles.itemSub}>
+                      v{entry.version} · {entry.grade} · {new Date(entry.releasedAt).toLocaleString()}
+                      {entry.feedback ? `\n${entry.feedback}` : ''}
+                    </Text>
+                  ))}
+                </ScrollView>
               </View>
-            </View>
-
-            <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
-              <TouchableOpacity
-                style={[styles.pickDocBtn, { flex: 1, marginBottom: 0 }]}
-                onPress={() => setShowInAppReader((v) => !v)}
-              >
-                <Ionicons name="book-outline" size={15} color="#00ffd0" />
-                <Text style={styles.pickDocText}>
-                  {showInAppReader ? 'Hide Reader' : 'Read In-App'}
-                </Text>
-              </TouchableOpacity>
-              {reviewTarget?.fileUri && (
-                <TouchableOpacity
-                  style={[styles.pickDocBtn, { flex: 1, marginBottom: 0, borderColor: '#818cf840' }]}
-                  onPress={() => handleOpenExternalApp(reviewTarget)}
-                >
-                  <Ionicons name="open-outline" size={15} color="#818cf8" />
-                  <Text style={[styles.pickDocText, { color: '#818cf8' }]}>
-                    Open With App
-                  </Text>
-                </TouchableOpacity>
-              )}
-            </View>
-
-            {showInAppReader && reviewTarget && (
-              <ScrollView style={styles.inAppReaderBox}>
-                <Text style={styles.readerHeader}>
-                  {reviewTarget.documentName || 'Attached file'}
-                </Text>
-                <Text style={styles.readerBody}>
-                  Submitted by: {reviewTarget.studentOrGroupName}{'\n'}
-                  Timestamp: {new Date(reviewTarget.submittedAt).toLocaleString()}{'\n\n'}
-                  {reviewTarget.contentNote}{'\n\n'}
-                  File references are stored locally. PDF rendering is not available in local-only mode.
-                </Text>
-              </ScrollView>
             )}
 
             <TextInput
               style={styles.input}
-              placeholder="Award Mark (e.g. 88% or 18/20)"
+              placeholder="Mark (e.g. 88% or 18/20)"
               placeholderTextColor="#71717a"
               value={markInput}
               onChangeText={setMarkInput}
@@ -925,9 +1056,7 @@ export default function LecturerUnitWorkspace() {
               onChangeText={setFeedbackInput}
             />
             <TouchableOpacity style={styles.primaryBtn} onPress={handleAwardMarks}>
-              <Text style={styles.primaryBtnText}>
-                {reviewTarget?.isGroup ? 'Award Group & Send to Students' : 'Award & Release Mark'}
-              </Text>
+              <Text style={styles.primaryBtnText}>Send grade</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -989,15 +1118,15 @@ const styles = StyleSheet.create({
   capsuleTitle: { fontSize: 16, fontWeight: '700', color: '#ffffff', marginBottom: 4 },
   helperText: { fontSize: 12, color: '#9ca3af', marginBottom: 12, lineHeight: 17 },
   subHeading: { fontSize: 13, fontWeight: '700', color: '#d1d5db', marginBottom: 8 },
+  resourceHeading: { fontSize: 17, fontWeight: '700', color: '#ffffff', marginBottom: 8 },
   emptyText: { fontSize: 13, color: '#71717a', paddingVertical: 6 },
   sectionHeaderRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 14,
+    marginBottom: 10,
   },
   sectionHeading: { fontSize: 17, fontWeight: '700', color: '#ffffff' },
-  sectionSub: { fontSize: 12, color: '#9ca3af', marginTop: 1 },
   addBtn: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1010,20 +1139,10 @@ const styles = StyleSheet.create({
   addBtnText: { fontSize: 12, fontWeight: '700', color: '#000' },
   uniTopRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
+    justifyContent: 'flex-end',
     alignItems: 'center',
     marginBottom: 8,
   },
-  uniPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: '#818cf818',
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
-  },
-  uniPillText: { fontSize: 11, fontWeight: '700', color: '#818cf8' },
   countdownPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1034,18 +1153,25 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   countdownText: { fontSize: 11, fontWeight: '700' },
-  instructionsText: { fontSize: 12, color: '#d1d5db', marginBottom: 6, lineHeight: 17 },
-  submissionRow: {
+  instructionsText: { fontSize: 12, color: '#a1a1aa', marginBottom: 5, lineHeight: 16 },
+  submissionCount: { fontSize: 11, color: '#9ca3af', marginTop: 4, marginBottom: 3 },
+  submissionDocumentRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#18181b',
-    borderRadius: 12,
-    padding: 12,
-    marginTop: 8,
-    borderWidth: 1,
-    borderColor: '#23232a',
+    paddingVertical: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: '#303036',
   },
-  gradeBadge: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: 999 },
+  submissionFileButton: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center' },
+  submissionFileDetails: { flex: 1, minWidth: 0, justifyContent: 'center' },
+  submissionGradedText: { color: '#4ade80', fontSize: 10, fontWeight: '600', marginTop: 3 },
+  gradeActionButton: {
+    width: 36,
+    height: 36,
+    marginLeft: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   rowItem: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1061,14 +1187,12 @@ const styles = StyleSheet.create({
   },
   itemTitle: { fontSize: 14, fontWeight: '600', color: '#ffffff' },
   itemSub: { fontSize: 12, color: '#9ca3af', marginTop: 2 },
-  sentBadge: {
-    backgroundColor: '#00ffd018',
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-  },
-  sentBadgeText: { fontSize: 10, fontWeight: '700', color: '#00ffd0' },
   taskPreview: { fontSize: 11, color: '#818cf8', marginTop: 3 },
+  assignmentBlock: {
+    paddingVertical: 10, marginBottom: 6,
+    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: '#303036',
+  },
+  taskDocumentRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 5 },
   confirmHint: { fontSize: 12, color: '#00ffd0', marginTop: 6, fontWeight: '600' },
   statusPillText: { fontSize: 10, fontWeight: '700', color: '#818cf8' },
   groupSetBox: {
@@ -1182,26 +1306,4 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   pickDocText: { fontSize: 12, fontWeight: '600', color: '#00ffd0' },
-  docPreviewBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-    backgroundColor: '#18181b',
-    borderRadius: 12,
-    padding: 12,
-    marginVertical: 10,
-    borderWidth: 1,
-    borderColor: '#23232a',
-  },
-  inAppReaderBox: {
-    backgroundColor: '#18181b',
-    borderRadius: 12,
-    padding: 12,
-    maxHeight: 140,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: '#00ffd030',
-  },
-  readerHeader: { fontSize: 13, fontWeight: '700', color: '#00ffd0', marginBottom: 6 },
-  readerBody: { fontSize: 12, color: '#d1d5db', lineHeight: 18 },
 });

@@ -11,26 +11,63 @@ import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useApi } from '../../context/ApiContext';
+import { useAuth } from '../../context/AuthContext';
+import { supabase } from '../../services/supabaseClient';
 import type { AlertItem } from '../../services/apiClient';
 import LoadingIndicator from '../../components/ui/LoadingIndicator';
 
 export default function LecturerAlertsScreen() {
   const api = useApi();
   const router = useRouter();
+  const { user } = useAuth();
   const [alerts, setAlerts] = useState<AlertItem[] | null>(null);
 
   useFocusEffect(
     useCallback(() => {
-      api.fetchLecturerAlerts().then(setAlerts);
+      let active = true;
+      void (async () => {
+        try {
+          const cached = await api.fetchCachedLecturerAlerts();
+          if (cached && active) setAlerts(cached);
+        } catch {
+          // ignore
+        }
+        try {
+          const latest = await api.fetchLecturerAlerts();
+          if (active) setAlerts(latest);
+        } catch {
+          if (active) setAlerts((prev) => prev ?? []);
+        }
+      })();
+      return () => {
+        active = false;
+      };
     }, [api])
   );
 
-  const handlePress = (a: AlertItem) => {
-    if (a.type === 'system') {
-      // Unit invitation → go to Courses to accept/decline
-      router.push('/lecturer/units' as any);
+  React.useEffect(() => {
+    if (!user?.id) return;
+    const channel = supabase
+      .channel(`lecturer-notifications-${user.id}`)
+      .on('postgres_changes', {
+        event: '*', schema: 'public', table: 'user_notifications',
+        filter: `recipient_user_id=eq.${user.id}`,
+      }, () => {
+        void api.fetchLecturerAlerts().then(setAlerts);
+      })
+      .subscribe();
+    return () => { void supabase.removeChannel(channel); };
+  }, [api, user?.id]);
+
+  const handlePress = async (a: AlertItem) => {
+    await api.markAlertRead(a.id);
+    setAlerts((current) => current?.map((item) => item.id === a.id ? { ...item, read: true } : item) || null);
+    if (a.type === 'invite') {
+      router.push({ pathname: '/lecturer/units', params: { inviteId: a.id.replace(/^invite:/, '') } } as any);
     } else if (a.unitId) {
       router.push(`/lecturer/units/${a.unitId}` as any);
+    } else if (a.type === 'system') {
+      router.push('/lecturer/units' as any);
     }
   };
 
@@ -58,19 +95,22 @@ export default function LecturerAlertsScreen() {
             alerts.map((a) => (
               <TouchableOpacity
                 key={a.id}
-                style={styles.alertCard}
+                style={[styles.alertCard, !a.read && styles.alertCardUnread]}
                 onPress={() => handlePress(a)}
                 activeOpacity={0.78}
               >
                 <View style={styles.iconWrap}>
                   <Ionicons
-                    name={a.type === 'system' ? 'mail-unread-outline' : 'notifications-outline'}
+                    name={a.type === 'system' || a.type === 'invite' ? 'mail-unread-outline' : a.type === 'submission' ? 'document-text-outline' : 'notifications-outline'}
                     size={20}
-                    color="#00ffd0"
+                    color={a.read ? '#9ca3af' : '#00ffd0'}
                   />
                 </View>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.title}>{a.title}</Text>
+                  <View style={styles.titleRow}>
+                    <Text style={styles.title}>{a.title}</Text>
+                    {!a.read && <Text style={styles.newBadge}>NEW</Text>}
+                  </View>
                   <Text style={styles.body}>{a.body}</Text>
                   <Text style={styles.time}>{new Date(a.createdAt).toLocaleString()}</Text>
                 </View>
@@ -113,6 +153,7 @@ const styles = StyleSheet.create({
     borderColor: '#23232a',
     gap: 12,
   },
+  alertCardUnread: { borderColor: '#00ffd040' },
   iconWrap: {
     width: 36,
     height: 36,
@@ -121,7 +162,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
-  title: { fontSize: 14, fontWeight: '600', color: '#ffffff' },
+  titleRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  title: { flex: 1, fontSize: 14, fontWeight: '600', color: '#ffffff' },
+  newBadge: { color: '#00ffd0', fontSize: 9, fontWeight: '800', backgroundColor: '#00ffd020', paddingHorizontal: 5, paddingVertical: 2, borderRadius: 4 },
   body: { fontSize: 12, color: '#d1d5db', marginTop: 3, lineHeight: 17 },
   time: { fontSize: 10, color: '#71717a', marginTop: 4 },
 });

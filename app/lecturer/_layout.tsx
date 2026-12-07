@@ -1,9 +1,34 @@
 import BottomNavRN from '@/components/lecturer/BottomNavRN';
-import { Stack } from 'expo-router';
+import { useAuth } from '@/context/AuthContext';
+import { Redirect, Stack, type Href } from 'expo-router';
 import React from 'react';
-import { View } from 'react-native';
+import { ActivityIndicator, StyleSheet, View } from 'react-native';
 
 export default function LecturerLayout() {
+  const { user, role, loading, lecturerActivationRequired } = useAuth();
+
+  if (loading) {
+    return (
+      <View style={styles.loading}>
+        <ActivityIndicator color="#00ffd0" />
+      </View>
+    );
+  }
+
+  if (!user || role !== 'lecturer') {
+    return (
+      <Redirect
+        href={
+          (user && lecturerActivationRequired
+            ? '/auth/lecturer-activate'
+            : role === 'student'
+              ? '/student/dashboard'
+              : '/welcome') as Href
+        }
+      />
+    );
+  }
+
   return (
     <View style={{ flex: 1, backgroundColor: '#000' }}>
       <Stack
@@ -27,3 +52,12 @@ export default function LecturerLayout() {
     </View>
   );
 }
+
+const styles = StyleSheet.create({
+  loading: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#000',
+  },
+});

@@ -1,12 +1,16 @@
 import { getDatabase, getLocalSession } from '../database/LocalDatabase';
 import { fetchLecturerInvites } from './UnitRepository';
-import { fetchMyClassDetails } from './ClassRepository';
-import type { AlertItem, GlobalSearchResult } from '../types';
+import { fetchCachedMyClassDetails, fetchMyClassDetails } from './ClassRepository';
+import { IS_DEV_TESTING } from '../../config/env';
+import { supabase } from '../supabaseClient';
+import { syncUserNotifications } from '../NotificationSync';
+import type { AlertItem, ClassDetail, GlobalSearchResult } from '../types';
 
 export async function fetchAlerts(): Promise<AlertItem[]> {
   const db = await getDatabase();
   const currentUser = await getLocalSession();
   if (!currentUser) return [];
+  await syncUserNotifications(db, currentUser.id);
   const rows = await db.getAllAsync<any>(
     `SELECT * FROM alerts
      WHERE recipient_user_id = ?
@@ -34,26 +38,85 @@ export async function markAlertRead(alertId: string): Promise<void> {
     alertId,
     currentUser.id
   );
+  if (!IS_DEV_TESTING && /^[0-9a-f-]{36}$/i.test(alertId)) {
+    try {
+      await supabase.from('user_notifications')
+        .update({ read_at: new Date().toISOString() })
+        .eq('id', alertId)
+        .eq('recipient_user_id', currentUser.id);
+    } catch {
+      // Local read state remains available and is reconciled on the next fetch.
+    }
+  } else if (!IS_DEV_TESTING && alertId.startsWith('invite:')) {
+    try {
+      const inviteId = alertId.slice('invite:'.length);
+      await supabase.from('user_notifications')
+        .update({ read_at: new Date().toISOString() })
+        .eq('category', 'invite')
+        .eq('entity_id', inviteId)
+        .eq('recipient_user_id', currentUser.id);
+    } catch {
+      // The invitation itself remains actionable even if its notification cannot sync.
+    }
+  }
+}
+
+export async function fetchCachedLecturerAlerts(): Promise<AlertItem[] | null> {
+  const db = await getDatabase();
+  const currentUser = await getLocalSession();
+  if (!currentUser || currentUser.role !== 'lecturer') return null;
+  await syncUserNotifications(db, currentUser.id);
+  const rows = await db.getAllAsync<any>(
+    `SELECT * FROM alerts
+     WHERE type IN ('lesson_change', 'assignment', 'group', 'announcement', 'assessment', 'resource', 'submission', 'grade', 'system') AND recipient_user_id = ?
+     ORDER BY created_at DESC`,
+    currentUser.id
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    unitId: r.unit_id || undefined,
+    title: r.title,
+    body: r.body,
+    createdAt: r.created_at,
+    read: !!r.read,
+    type: r.type,
+  }));
 }
 
 export async function fetchLecturerAlerts(): Promise<AlertItem[]> {
   const db = await getDatabase();
   const currentUser = await getLocalSession();
   if (!currentUser || currentUser.role !== 'lecturer') return [];
+  await syncUserNotifications(db, currentUser.id);
   const invites = await fetchLecturerInvites();
+  for (const invite of invites) {
+    await db.runAsync(
+      `INSERT OR IGNORE INTO alerts
+         (id, unit_id, title, body, created_at, read, type, recipient_user_id)
+       VALUES (?, ?, ?, ?, ?, 0, 'invite', ?)`,
+      `invite:${invite.id}`, invite.unitId,
+      `Invitation: ${invite.unitCode} · ${invite.unitTitle}`,
+      `${invite.invitedBy} invited you to teach ${invite.className} (${invite.university}).`,
+      invite.invitedAt, currentUser.id,
+    );
+  }
+  const readInvites = await db.getAllAsync<{ id: string }>(
+    `SELECT id FROM alerts WHERE recipient_user_id = ? AND read = 1`, currentUser.id,
+  );
+  const readInviteIds = new Set(readInvites.map((row) => row.id));
   const inviteAlerts: AlertItem[] = invites.map((inv) => ({
-    id: `inv-alert-${inv.id}`,
+    id: `invite:${inv.id}`,
     unitId: inv.unitId,
     title: `Invitation: ${inv.unitCode} · ${inv.unitTitle}`,
     body: `${inv.invitedBy} invited you to teach ${inv.className} (${inv.university}).`,
     createdAt: inv.invitedAt,
-    read: false,
-    type: 'announcement',
+    read: readInviteIds.has(`invite:${inv.id}`),
+    type: 'invite',
   }));
 
   const rows = await db.getAllAsync<any>(
     `SELECT * FROM alerts
-     WHERE type IN ('lesson_change', 'assignment', 'group') AND recipient_user_id = ?
+     WHERE type IN ('lesson_change', 'assignment', 'group', 'announcement', 'assessment', 'resource', 'submission', 'grade', 'system') AND recipient_user_id = ?
      ORDER BY created_at DESC`,
     currentUser.id
   );
@@ -70,42 +133,47 @@ export async function fetchLecturerAlerts(): Promise<AlertItem[]> {
   return [...inviteAlerts, ...systemAlerts];
 }
 
-export async function fetchPlanner(): Promise<
-  Array<{
-    id: string;
-    title: string;
-    description: string;
-    date: string;
-    time: string;
-    type: 'lesson' | 'assignment' | 'exam' | 'study';
-    unitId?: string;
-    unitCode?: string;
-  }>
-> {
-  const items: Array<{
-    id: string;
-    title: string;
-    description: string;
-    date: string;
-    time: string;
-    type: 'lesson' | 'assignment' | 'exam' | 'study';
-    unitId?: string;
-    unitCode?: string;
-  }> = [];
+type PlannerItem = {
+  id: string;
+  title: string;
+  description: string;
+  date: string;
+  time: string;
+  type: 'lesson' | 'assignment' | 'exam' | 'study';
+  unitId?: string;
+  unitCode?: string;
+};
+
+async function buildPlanner(classes: ClassDetail[]): Promise<PlannerItem[]> {
+  const items: PlannerItem[] = [];
   const db = await getDatabase();
   const currentUser = await getLocalSession();
   if (!currentUser) return items;
-  const classes = await fetchMyClassDetails();
   const unitIds = classes.flatMap((cls) => cls.units.map((unit) => unit.id));
   if (unitIds.length === 0) return items;
   const placeholders = unitIds.map(() => '?').join(', ');
 
-  const lessons = await db.getAllAsync<any>(
-    `SELECT l.*, u.code, u.title FROM lessons l
-     JOIN units u ON u.id = l.unit_id
-     WHERE u.id IN (${placeholders})`,
-    ...unitIds
-  );
+  const [lessons, assignments, submissions, assessments] = await Promise.all([
+    db.getAllAsync<any>(
+      `SELECT l.*, u.code, u.title FROM lessons l
+       JOIN units u ON u.id = l.unit_id
+       WHERE u.id IN (${placeholders})`,
+      ...unitIds
+    ),
+    db.getAllAsync<any>(
+      `SELECT * FROM assignments WHERE unit_id IN (${placeholders}) ORDER BY due_date ASC`,
+      ...unitIds
+    ),
+    db.getAllAsync<any>(
+      `SELECT * FROM submissions WHERE unit_id IN (${placeholders})`,
+      ...unitIds
+    ),
+    db.getAllAsync<any>(
+      `SELECT * FROM assessments WHERE date IS NOT NULL
+       AND unit_id IN (${placeholders}) ORDER BY date ASC`,
+      ...unitIds
+    ),
+  ]);
   for (const l of lessons) {
     items.push({
       id: `pl-l-${l.id}`,
@@ -119,14 +187,6 @@ export async function fetchPlanner(): Promise<
     });
   }
 
-  const assignments = await db.getAllAsync<any>(
-    `SELECT * FROM assignments WHERE unit_id IN (${placeholders}) ORDER BY due_date ASC`,
-    ...unitIds
-  );
-  const submissions = await db.getAllAsync<any>(
-    `SELECT * FROM submissions WHERE unit_id IN (${placeholders})`,
-    ...unitIds
-  );
   for (const a of assignments) {
     const submission = submissions.find((item) => {
       if (item.assignment_id !== a.id) return false;
@@ -148,11 +208,6 @@ export async function fetchPlanner(): Promise<
     });
   }
 
-  const assessments = await db.getAllAsync<any>(
-    `SELECT * FROM assessments WHERE date IS NOT NULL
-     AND unit_id IN (${placeholders}) ORDER BY date ASC`,
-    ...unitIds
-  );
   for (const ex of assessments) {
     items.push({
       id: `pl-ex-${ex.id}`,
@@ -169,13 +224,24 @@ export async function fetchPlanner(): Promise<
   return items;
 }
 
+export async function fetchPlanner(): Promise<PlannerItem[]> {
+  return buildPlanner(await fetchMyClassDetails());
+}
+
+export async function fetchCachedPlanner(): Promise<PlannerItem[] | null> {
+  const classes = await fetchCachedMyClassDetails();
+  return classes ? buildPlanner(classes) : null;
+}
+
 export async function globalSearch(query: string): Promise<GlobalSearchResult[]> {
   const q = query.trim().toLowerCase();
   if (!q) return [];
   const pattern = `%${q}%`;
+  const prefix = `${q}%`;
   const db = await getDatabase();
   const results: GlobalSearchResult[] = [];
-  const classes = await fetchMyClassDetails();
+  const classes = await fetchCachedMyClassDetails();
+  if (!classes?.length) return results;
   const unitIds = classes.flatMap((cls) => cls.units.map((unit) => unit.id));
   if (unitIds.length === 0) return results;
   const placeholders = unitIds.map(() => '?').join(', ');
@@ -184,8 +250,47 @@ export async function globalSearch(query: string): Promise<GlobalSearchResult[]>
     `SELECT u.*, c.name AS class_name, c.university FROM units u
      JOIN classes c ON c.id = u.class_id
      WHERE u.id IN (${placeholders})
-       AND (LOWER(u.code) LIKE ? OR LOWER(u.title) LIKE ? OR LOWER(u.description) LIKE ?)`,
-    ...unitIds, pattern, pattern, pattern
+       AND (LOWER(u.code) LIKE ? OR LOWER(u.title) LIKE ? OR LOWER(u.description) LIKE ?)
+     ORDER BY CASE
+       WHEN LOWER(u.code) = ? OR LOWER(u.title) = ? THEN 0
+       WHEN LOWER(u.code) LIKE ? OR LOWER(u.title) LIKE ? THEN 1
+       ELSE 2
+     END, LOWER(u.title) ASC, u.id ASC`,
+    ...unitIds, pattern, pattern, pattern, q, q, prefix, prefix
+  );
+  const resources = await db.getAllAsync<any>(
+    `SELECT r.*, u.code AS unit_code FROM unit_resources r
+     JOIN units u ON u.id = r.unit_id
+     WHERE u.id IN (${placeholders})
+       AND (LOWER(r.title) LIKE ? OR LOWER(COALESCE(r.file_name, '')) LIKE ?)
+     ORDER BY CASE
+       WHEN LOWER(r.title) = ? OR LOWER(COALESCE(r.file_name, '')) = ? THEN 0
+       WHEN LOWER(r.title) LIKE ? OR LOWER(COALESCE(r.file_name, '')) LIKE ? THEN 1
+       ELSE 2
+     END, LOWER(COALESCE(r.file_name, r.title)) ASC, r.id ASC`,
+    ...unitIds, pattern, pattern, q, q, prefix, prefix
+  );
+  const assignments = await db.getAllAsync<any>(
+    `SELECT * FROM assignments
+     WHERE unit_id IN (${placeholders})
+       AND (LOWER(title) LIKE ? OR LOWER(unit_code) LIKE ? OR LOWER(COALESCE(instructions, '')) LIKE ?)
+     ORDER BY CASE
+       WHEN LOWER(title) = ? OR LOWER(unit_code) = ? THEN 0
+       WHEN LOWER(title) LIKE ? OR LOWER(unit_code) LIKE ? THEN 1
+       ELSE 2
+     END, LOWER(title) ASC, id ASC`,
+    ...unitIds, pattern, pattern, pattern, q, q, prefix, prefix
+  );
+  const assessments = await db.getAllAsync<any>(
+    `SELECT * FROM assessments
+     WHERE unit_id IN (${placeholders})
+       AND (LOWER(type) LIKE ? OR LOWER(unit_code) LIKE ? OR LOWER(COALESCE(venue, '')) LIKE ?)
+     ORDER BY CASE
+       WHEN LOWER(type) = ? OR LOWER(unit_code) = ? THEN 0
+       WHEN LOWER(type) LIKE ? OR LOWER(unit_code) LIKE ? THEN 1
+       ELSE 2
+     END, LOWER(type) ASC, id ASC`,
+    ...unitIds, pattern, pattern, pattern, q, q, prefix, prefix
   );
   for (const u of units) {
     results.push({
@@ -199,13 +304,6 @@ export async function globalSearch(query: string): Promise<GlobalSearchResult[]>
     });
   }
 
-  const resources = await db.getAllAsync<any>(
-    `SELECT r.*, u.code AS unit_code FROM unit_resources r
-     JOIN units u ON u.id = r.unit_id
-     WHERE u.id IN (${placeholders})
-       AND (LOWER(r.title) LIKE ? OR LOWER(COALESCE(r.file_name, '')) LIKE ?)`,
-    ...unitIds, pattern, pattern
-  );
   for (const r of resources) {
     results.push({
       id: `gs-r-${r.id}`,
@@ -218,12 +316,6 @@ export async function globalSearch(query: string): Promise<GlobalSearchResult[]>
     });
   }
 
-  const assignments = await db.getAllAsync<any>(
-    `SELECT * FROM assignments
-     WHERE unit_id IN (${placeholders})
-       AND (LOWER(title) LIKE ? OR LOWER(unit_code) LIKE ? OR LOWER(COALESCE(instructions, '')) LIKE ?)`,
-    ...unitIds, pattern, pattern, pattern
-  );
   for (const a of assignments) {
     results.push({
       id: `gs-a-${a.id}`,
@@ -236,12 +328,6 @@ export async function globalSearch(query: string): Promise<GlobalSearchResult[]>
     });
   }
 
-  const assessments = await db.getAllAsync<any>(
-    `SELECT * FROM assessments
-     WHERE unit_id IN (${placeholders})
-       AND (LOWER(type) LIKE ? OR LOWER(unit_code) LIKE ? OR LOWER(COALESCE(venue, '')) LIKE ?)`,
-    ...unitIds, pattern, pattern, pattern
-  );
   for (const ex of assessments) {
     results.push({
       id: `gs-ex-${ex.id}`,

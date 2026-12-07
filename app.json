@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "skoooola",
+    "name": "Skolar",
     "slug": "skoooola",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -20,15 +20,16 @@
         "backgroundColor": "#ffffff"
       },
       "package": "com.skoooola.app",
+      "googleServicesFile": "./google-services.json",
       "intentFilters": [
         {
           "action": "VIEW",
-          "autoVerify": true,
+          "autoVerify": false,
           "data": [
             {
               "scheme": "skoooola",
-              "host": "*.supabase.co",
-              "pathPrefix": "/oauth/google"
+              "host": "auth",
+              "pathPrefix": "/callback"
             }
           ],
           "category": [
@@ -54,20 +55,36 @@
           "backgroundColor": "#ffffff"
         }
       ],
-      "expo-sqlite"
+      "expo-sqlite",
+      "expo-updates",
+      "expo-image",
+      "expo-notifications"
     ],
     "extra": {
       "router": {
-        "origin": false
+        "origin": false,
+        "asyncRoutes": {
+          "web": true
+        }
       },
+      "SUPABASE_URL": "https://ezvkntmwibfenkadtrmx.supabase.co",
+      "SUPABASE_ANON_KEY": "sb_publishable_ZCbMVpZF2Ia9BUXGYPID2A_FTWKu5mh",
       "eas": {
-        "projectId": "your-project-id"
-      },
-      "SUPABASE_URL": "https://tkqasbeqrfzgyefcclpc.supabase.co",
-      "SUPABASE_ANON_KEY": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRrcWFzYmVxcmZ6Z3llZmNjbHBjIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NDgzNTI5OTksImV4cCI6MjA2MzkyODk5OX0.JsFimU6Pex4ASR_UmC-er97_a5CbdONf4N3nuNviSng"
+        "projectId": "35cdded0-932d-416a-9d33-04e7f448dfc7"
+      }
     },
     "experiments": {
       "typedRoutes": true
+    },
+    "owner": "lwsjnfwkajbefiawkeiwa",
+    "updates": {
+      "url": "https://u.expo.dev/35cdded0-932d-416a-9d33-04e7f448dfc7",
+      "enabled": true,
+      "checkAutomatically": "ON_LOAD",
+      "fallbackToCacheTimeout": 0
+    },
+    "runtimeVersion": {
+      "policy": "fingerprint"
     }
   }
 }

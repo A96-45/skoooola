@@ -43,11 +43,42 @@ export default function StudentPlannerScreen() {
     unitCode?: string;
   }> | null>(null);
   const [filter, setFilter] = useState<FilterType>('all');
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const loadPlanner = useCallback(async (isActive: () => boolean = () => true) => {
+    setLoadError(null);
+    try {
+      const cached = await api.fetchCachedPlanner();
+      if (cached && isActive()) {
+        setItems(cached);
+      }
+    } catch (error) {
+      if (isActive()) {
+        setLoadError(error instanceof Error ? error.message : 'Could not load saved planner data.');
+      }
+    }
+
+    try {
+      const latest = await api.fetchPlanner();
+      if (isActive()) {
+        setItems(latest);
+        setLoadError(null);
+      }
+    } catch (error) {
+      if (isActive()) {
+        setLoadError(error instanceof Error ? error.message : 'Could not refresh planner data.');
+      }
+    }
+  }, [api]);
 
   useFocusEffect(
     useCallback(() => {
-      api.fetchPlanner().then(setItems);
-    }, [api])
+      let active = true;
+      void loadPlanner(() => active);
+      return () => {
+        active = false;
+      };
+    }, [loadPlanner])
   );
 
   const filtered = (items || []).filter((i) =>
@@ -101,8 +132,22 @@ export default function StudentPlannerScreen() {
       </ScrollView>
 
       <ScrollView contentContainerStyle={styles.body} showsVerticalScrollIndicator={false}>
+        {loadError && items && (
+          <Text style={{ color: '#fca5a5', marginBottom: 10 }}>
+            Showing saved information. {loadError}
+          </Text>
+        )}
         {!items ? (
-          <LoadingIndicator style={{ marginTop: 40 }} />
+          loadError ? (
+            <View style={styles.capsule}>
+              <Text style={styles.emptyText}>{loadError}</Text>
+              <TouchableOpacity onPress={() => void loadPlanner()}>
+                <Text style={{ color: '#00ffd0', fontWeight: '700' }}>Try again</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <LoadingIndicator style={{ marginTop: 40 }} />
+          )
         ) : filtered.length === 0 ? (
           <View style={styles.capsule}>
             <Text style={styles.emptyText}>No items match this filter.</Text>

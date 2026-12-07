@@ -44,32 +44,51 @@ export default function GlobalSearchModal({
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<GlobalSearchResult[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!visible) {
-      setQuery('');
-      setResults([]);
-      return;
-    }
+    if (!visible) return;
+    let active = true;
     const timer = setTimeout(async () => {
       if (!query.trim()) {
         setResults([]);
+        setError(null);
+        setLoading(false);
         return;
       }
       setLoading(true);
+      setError(null);
       try {
         const res = await api.globalSearch(query);
-        setResults(res);
+        if (active) setResults(res);
+      } catch (searchError) {
+        if (active) {
+          setResults([]);
+          setError(
+            searchError instanceof Error ? searchError.message : 'Search could not be completed.'
+          );
+        }
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     }, 150);
 
-    return () => clearTimeout(timer);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [api, query, visible]);
 
-  const handleOpenResult = (item: GlobalSearchResult) => {
+  const handleClose = () => {
+    setQuery('');
+    setResults([]);
+    setError(null);
+    setLoading(false);
     onClose();
+  };
+
+  const handleOpenResult = (item: GlobalSearchResult) => {
+    handleClose();
     if (role === 'lecturer') {
       const tabParam =
         item.tab === 'topics_notes'
@@ -88,7 +107,7 @@ export default function GlobalSearchModal({
   };
 
   return (
-    <Modal visible={visible} animationType="fade" transparent onRequestClose={onClose}>
+    <Modal visible={visible} animationType="fade" transparent onRequestClose={handleClose}>
       <View style={styles.backdrop}>
         <View style={styles.card}>
           <View style={styles.searchBar}>
@@ -101,7 +120,7 @@ export default function GlobalSearchModal({
               onChangeText={setQuery}
               autoFocus
             />
-            <TouchableOpacity onPress={onClose} style={styles.closeBtn}>
+            <TouchableOpacity onPress={handleClose} style={styles.closeBtn}>
               <Ionicons name="close" size={20} color="#9ca3af" />
             </TouchableOpacity>
           </View>
@@ -112,6 +131,8 @@ export default function GlobalSearchModal({
             <Text style={styles.hint}>
               Type a unit code (e.g. CS301), assignment title, PDF name, or exam...
             </Text>
+          ) : error ? (
+            <Text style={styles.hint}>{error}</Text>
           ) : results.length === 0 ? (
             <Text style={styles.hint}>No matching items found.</Text>
           ) : (

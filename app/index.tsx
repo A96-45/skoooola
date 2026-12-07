@@ -1,10 +1,10 @@
 import { useAuth } from '@/context/AuthContext';
-import { Redirect } from 'expo-router';
+import { Redirect, type Href } from 'expo-router';
 import React from 'react';
 import { ActivityIndicator, StyleSheet, View } from 'react-native';
 
 export default function IndexRoute() {
-  const { user, role, loading } = useAuth();
+  const { user, role, loading, lecturerActivationRequired, callbackError } = useAuth();
 
   if (loading) {
     return (
@@ -12,6 +12,14 @@ export default function IndexRoute() {
         <ActivityIndicator color="#818cf8" />
       </View>
     );
+  }
+
+  if (callbackError) {
+    return <Redirect href={'/auth/callback' as Href} />;
+  }
+
+  if (lecturerActivationRequired) {
+    return <Redirect href={'/auth/lecturer-activate' as Href} />;
   }
 
   if (user && role === 'student') {

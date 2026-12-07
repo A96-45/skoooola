@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ScrollView,
   StyleSheet,
@@ -12,6 +12,7 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useApi } from '../../context/ApiContext';
 import { useAuth } from '../../context/AuthContext';
+import { supabase } from '../../services/supabaseClient';
 import { useAppTheme } from '../../context/ThemeContext';
 import GlobalSearchModal from '../../components/GlobalSearchModal';
 import { FadeInView } from '../../components/ui/AnimatedMotion';
@@ -28,9 +29,9 @@ const statusColor: Record<LessonStatus, string> = {
 };
 
 const statusLabel: Record<LessonStatus, string> = {
-  online: 'ONLINE',
-  physical: 'PHYSICAL',
-  no_class: 'NO CLASS',
+  online: 'CONFIRMED · ONLINE',
+  physical: 'CONFIRMED · PHYSICAL',
+  no_class: 'CONFIRMED · NO CLASS',
   not_confirmed: 'NOT CONFIRMED',
 };
 
@@ -70,8 +71,9 @@ function getResultTotal(results: HomeSummary['results']) {
   let possible = 0;
   let included = 0;
   for (const result of results) {
-    const fraction = result.grade.match(/^\s*(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*$/);
-    const percentage = result.grade.match(/^\s*(\d+(?:\.\d+)?)\s*%\s*$/);
+    const grade = String(result.grade ?? '');
+    const fraction = grade.match(/^\s*(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*$/);
+    const percentage = grade.match(/^\s*(\d+(?:\.\d+)?)\s*%\s*$/);
     const score = fraction
       ? { earned: Number(fraction[1]), possible: Number(fraction[2]) }
       : percentage
@@ -89,26 +91,79 @@ function getResultTotal(results: HomeSummary['results']) {
 
 export default function StudentDashboard() {
   const api = useApi();
-  const router = useRouter();
   const { user } = useAuth();
+  const router = useRouter();
   const { theme } = useAppTheme();
   const [data, setData] = useState<HomeSummary | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [showSearch, setShowSearch] = useState(false);
 
-  const loadSummary = useCallback(() => {
-    api.fetchHomeSummary().then(setData);
+  useEffect(() => {
+    if (!user?.id) return;
+    const channel = supabase
+      .channel(`student-dashboard-notifications-${user.id}`)
+      .on('postgres_changes', {
+        event: '*', schema: 'public', table: 'user_notifications',
+        filter: `recipient_user_id=eq.${user.id}`,
+      }, () => {
+        void api.fetchHomeSummary().then(setData).catch((error) => {
+          console.warn('Could not refresh the student dashboard after a notification:', error);
+        });
+      })
+      .subscribe();
+    return () => { void supabase.removeChannel(channel); };
+  }, [api, user?.id]);
+
+  const loadSummary = useCallback(async (isActive: () => boolean = () => true) => {
+    setLoadError(null);
+    try {
+      const cached = await api.fetchCachedHomeSummary();
+      if (cached && isActive()) {
+        setData(cached);
+      }
+    } catch (error) {
+      if (isActive()) {
+        setLoadError(error instanceof Error ? error.message : 'Could not load saved Home data.');
+      }
+    }
+
+    try {
+      const latest = await api.fetchHomeSummary();
+      if (isActive()) {
+        setData(latest);
+        setLoadError(null);
+      }
+    } catch (error) {
+      if (isActive()) {
+        const message = error instanceof Error ? error.message : 'Could not refresh Home data.';
+        setLoadError(message);
+      }
+    }
   }, [api]);
 
   useFocusEffect(
     useCallback(() => {
-      loadSummary();
+      let active = true;
+      void loadSummary(() => active);
+      return () => {
+        active = false;
+      };
     }, [loadSummary])
   );
 
   if (!data) {
     return (
       <SafeAreaView style={styles.loadingContainer}>
-        <LoadingIndicator />
+        {loadError ? (
+          <View style={{ alignItems: 'center', gap: 12, padding: 24 }}>
+            <Text style={{ color: '#fca5a5', textAlign: 'center' }}>{loadError}</Text>
+            <TouchableOpacity onPress={() => void loadSummary()}>
+              <Text style={{ color: '#00ffd0', fontWeight: '700' }}>Try again</Text>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <LoadingIndicator />
+        )}
       </SafeAreaView>
     );
   }
@@ -135,13 +190,16 @@ export default function StudentDashboard() {
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
-        {/* ── Header: greeting, date, class label, search, planner, alerts ── */}
+        {loadError && (
+          <Text style={{ color: '#fca5a5', marginBottom: 10 }}>
+            Showing saved information. {loadError}
+          </Text>
+        )}
+        {/* Header: greeting, date, search, planner, alerts */}
         <View style={styles.header}>
           <View style={styles.headerTop}>
             <View style={{ flex: 1 }}>
-              <Text style={[styles.greeting, { color: theme.text }]}>
-                {data.greeting}{user?.name ? `, ${user.name}` : ''}
-              </Text>
+              <Text style={[styles.greeting, { color: theme.text }]}>Home</Text>
               <Text style={[styles.date, { color: theme.subtext }]}>{data.date}</Text>
             </View>
             <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -173,15 +231,6 @@ export default function StudentDashboard() {
               </TouchableOpacity>
             </View>
           </View>
-          <TouchableOpacity
-            style={styles.classPill}
-            onPress={() => router.push('/student/units' as any)}
-            activeOpacity={0.75}
-          >
-            <Ionicons name="school-outline" size={13} color="#818cf8" />
-            <Text style={styles.classLabel}>{data.classLabel}</Text>
-          </TouchableOpacity>
-
           {urgentAssignment && (
             <TouchableOpacity
               style={styles.reminderBanner}
@@ -529,20 +578,6 @@ const styles = StyleSheet.create({
   },
   greeting: { fontSize: 22, fontWeight: '700', color: '#ffffff' },
   date: { fontSize: 13, color: '#9ca3af', marginTop: 2 },
-  classPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    alignSelf: 'flex-start',
-    backgroundColor: '#818cf815',
-    borderWidth: 1,
-    borderColor: '#818cf830',
-    borderRadius: 999,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    marginTop: 10,
-    gap: 6,
-  },
-  classLabel: { fontSize: 12, color: '#c7d2fe', fontWeight: '500' },
   reminderBanner: {
     flexDirection: 'row',
     alignItems: 'center',

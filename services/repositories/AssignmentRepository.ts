@@ -1,11 +1,15 @@
 import * as Crypto from 'expo-crypto';
-import { getDatabase, getLocalSession } from '../database/LocalDatabase';
+import { getDatabase, getLocalSession, withSerializedTransaction } from '../database/LocalDatabase';
 import { enqueueOutbox } from '../sync/SyncQueue';
-import { fetchMyClassDetails } from './ClassRepository';
+import { fetchCachedMyClassDetails, fetchMyClassDetails } from './ClassRepository';
 import { assertLecturerUnitAccess, assertStudentUnitAccess } from './access';
 import { ensureGroupWorkspace, getCurrentUnitGroup } from './groupMembership';
+import { IS_DEV_TESTING } from '../../config/env';
+import { supabase } from '../supabaseClient';
+import { syncUserNotifications } from '../NotificationSync';
 import type {
   Assignment,
+  ClassDetail,
   GroupWorkspace,
   HomeSummary,
   SubmissionRecord,
@@ -13,6 +17,17 @@ import type {
   TodayLesson,
   UnitGroupSet,
 } from '../types';
+
+function parseJsonArray<T>(value: unknown): T[] {
+  if (Array.isArray(value)) return value as T[];
+  if (typeof value !== 'string' || !value) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed as T[] : [];
+  } catch {
+    return [];
+  }
+}
 
 function formatGreeting(): string {
   const hr = new Date().getHours();
@@ -29,10 +44,9 @@ function formatDateLabel(): string {
   });
 }
 
-export async function fetchHomeSummary(): Promise<HomeSummary> {
+async function buildHomeSummary(classes: ClassDetail[]): Promise<HomeSummary> {
   const db = await getDatabase();
   const currentUser = await getLocalSession();
-  const classes = await fetchMyClassDetails();
   const primaryClass = classes[0];
   const unitIds = classes.flatMap((cls) => cls.units.map((unit) => unit.id));
   const todayDay = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date().getDay()];
@@ -77,7 +91,7 @@ export async function fetchHomeSummary(): Promise<HomeSummary> {
          FROM submissions s
          LEFT JOIN assignments a ON a.id = s.assignment_id
          LEFT JOIN units u ON u.id = s.unit_id
-         WHERE s.unit_id IN (${placeholders})
+         WHERE s.unit_id IN (${placeholders}) AND s.sync_status = 'submitted'
          ORDER BY s.submitted_at DESC`,
         ...unitIds
       )
@@ -85,7 +99,7 @@ export async function fetchHomeSummary(): Promise<HomeSummary> {
   const belongsToCurrentUser = (row: any) => {
     if (!currentUser) return false;
     if (row.submitter_user_id === currentUser.id) return true;
-    const memberIds = JSON.parse(row.members_snapshot_user_ids_json || '[]') as string[];
+    const memberIds = parseJsonArray<string>(row.members_snapshot_user_ids_json);
     return memberIds.includes(currentUser.id);
   };
   const resultRows = relevantSubmissions.filter((row) =>
@@ -136,7 +150,7 @@ export async function fetchHomeSummary(): Promise<HomeSummary> {
         unitCode: r.unit_code,
         title: r.title,
         instructions: r.instructions || undefined,
-        taskDocs: JSON.parse(r.task_docs_json || '[]'),
+        taskDocs: parseJsonArray<{ name: string; uri?: string }>(r.task_docs_json),
         type: r.type,
         dueDate: r.due_date,
         submitted: !!submission,
@@ -158,11 +172,24 @@ export async function fetchHomeSummary(): Promise<HomeSummary> {
   };
 }
 
+export async function fetchHomeSummary(): Promise<HomeSummary> {
+  const classes = await fetchMyClassDetails();
+  const db = await getDatabase();
+  const user = await getLocalSession();
+  if (user) await syncUserNotifications(db, user.id);
+  return buildHomeSummary(classes);
+}
+
+export async function fetchCachedHomeSummary(): Promise<HomeSummary | null> {
+  const classes = await fetchCachedMyClassDetails();
+  return classes ? buildHomeSummary(classes) : null;
+}
+
 export async function submitStudentAssignment(
   assignmentId: string,
   note: string,
   files: Array<{ name: string; uri?: string }> = []
-): Promise<void> {
+): Promise<'submitted' | 'pending'> {
   const db = await getDatabase();
   const currentUser = await getLocalSession();
   if (!currentUser) throw new Error('Sign in before submitting an assignment.');
@@ -191,19 +218,35 @@ export async function submitStudentAssignment(
   if (!memberUserIds.includes(currentUser.id)) {
     throw new Error('This account is not part of the assigned group.');
   }
-  const idempotencyKey = `sub:${assignmentId}:${group?.id || currentUser.id}`;
+  const priorRows = await db.getAllAsync<any>(
+    `SELECT * FROM submissions WHERE assignment_id = ? ORDER BY attempt_number DESC, submitted_at DESC`,
+    assignmentId,
+  );
+  const attemptsUsed = priorRows.filter((row) => {
+    if (group) return row.group_id === group.id || (
+      !row.group_id && JSON.parse(row.members_snapshot_user_ids_json || '[]').includes(currentUser.id)
+    );
+    return !row.is_group && row.submitter_user_id === currentUser.id;
+  }).length;
+  const maxAttempts = Math.max(1, Number(a.max_attempts) || 1);
+  if (attemptsUsed >= maxAttempts) throw new Error('You have used all allowed attempts for this assignment.');
+  const attemptNumber = attemptsUsed + 1;
+  const groupId = group?.id || null;
+  const idempotencyKey = `sub:${assignmentId}:${groupId || currentUser.id}:attempt:${attemptNumber}`;
+  let submissionId = Crypto.randomUUID();
   const fileNames = files.map((f) => f.name);
   const now = new Date().toISOString();
+  const submittedAt = new Date().toISOString();
 
-  await db.withTransactionAsync(async () => {
+  await withSerializedTransaction(db, async () => {
     await db.runAsync(
       `INSERT OR IGNORE INTO submissions
         (id, assignment_id, assignment_title, unit_id, university, student_or_group_name,
          is_group, members_snapshot_json, members_snapshot_user_ids_json, submitter_user_id,
-         submitted_at, content_note, document_name, file_uri, grading_mode,
-         opened_by_lecturer, released, idempotency_key)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
-      Crypto.randomUUID(),
+         group_id, attempt_number, submitted_at, content_note, document_name, file_uri, grading_mode,
+         opened_by_lecturer, released, idempotency_key, sync_status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 'pending')`,
+      submissionId,
       a.id,
       a.title,
       a.unit_id,
@@ -213,6 +256,8 @@ export async function submitStudentAssignment(
       JSON.stringify(memberSnapshot),
       JSON.stringify(memberUserIds),
       currentUser.id,
+      groupId,
+      attemptNumber,
       now,
       note.trim(),
       fileNames[0] || null,
@@ -221,30 +266,166 @@ export async function submitStudentAssignment(
       idempotencyKey
     );
 
-    await enqueueOutbox(db, {
-      entityType: 'submission',
-      entityId: assignmentId,
-      operation: 'submit',
-      idempotencyKey,
-      status: 'pending',
-      payload: { assignmentId, userId: currentUser.id, note: note.trim(), files: fileNames },
-    });
-    const lecturerRows = await db.getAllAsync<{ lecturer_user_id: string }>(
-      `SELECT lecturer_user_id FROM lecturer_invites
-       WHERE unit_id = ? AND status = 'accepted' AND lecturer_user_id IS NOT NULL`,
-      a.unit_id
-    );
-    for (const lecturer of lecturerRows) {
-      await db.runAsync(
-        `INSERT INTO alerts
-           (id, unit_id, recipient_user_id, title, body, created_at, read, type)
-         VALUES (?, ?, ?, ?, ?, ?, 0, 'assignment')`,
-        Crypto.randomUUID(), a.unit_id, lecturer.lecturer_user_id,
-        `Submission received: ${a.title}`,
-        `${studentOrGroupName} submitted work.`, now
-      );
-    }
   });
+  const persistedSubmission = await db.getFirstAsync<{ id: string }>(
+    `SELECT id FROM submissions WHERE idempotency_key = ?`, idempotencyKey,
+  );
+  if (persistedSubmission) submissionId = persistedSubmission.id;
+
+  const payload = {
+    submissionId,
+    assignmentId: a.id,
+    unitId: a.unit_id,
+    assignmentTitle: a.title,
+    unitCode: a.unit_code,
+    university: unit.university,
+    studentOrGroupName,
+    isGroup: a.type === 'group',
+    memberUserIds,
+    memberNames: memberSnapshot,
+    contentNote: note.trim(),
+    files,
+    idempotencyKey,
+    clientAttemptAt: submittedAt,
+    groupId,
+    attemptNumber,
+  };
+  if (IS_DEV_TESTING) {
+    await db.runAsync(`UPDATE submissions SET sync_status = 'submitted' WHERE id = ?`, submissionId);
+    return 'submitted';
+  }
+  try {
+    const receipt = await publishAssignmentSubmission(payload);
+    await db.runAsync(
+      `UPDATE submissions SET sync_status = 'submitted', submitted_at = ?, attempt_number = ?, offline_delivery = ?, late_submission = ?, remote_files_json = ? WHERE id = ?`,
+      receipt.submittedAt, receipt.attemptNumber, receipt.offlineDelivery ? 1 : 0, receipt.lateSubmission ? 1 : 0, JSON.stringify(files.map((file, index) => ({
+        name: file.name,
+        path: `${a.unit_id}/${currentUser.id}/${submissionId}/${index}-${safeFileName(file.name)}`,
+      }))), submissionId,
+    );
+    return 'submitted';
+  } catch (error) {
+    await db.runAsync(`UPDATE submissions SET sync_status = 'pending' WHERE id = ?`, submissionId);
+    await enqueueOutbox(db, {
+      entityType: 'submission', entityId: submissionId, operation: 'submit', idempotencyKey,
+      payload,
+    });
+    return 'pending';
+  }
+}
+
+function safeFileName(name: string): string {
+  return name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-120) || 'submission-file';
+}
+
+export async function publishAssignmentSubmission(payload: {
+  submissionId: string; assignmentId: string; unitId: string; assignmentTitle: string;
+  unitCode: string; university: string; studentOrGroupName: string; isGroup: boolean;
+  memberUserIds: string[]; contentNote: string; files: Array<{ name: string; uri?: string }>;
+  memberNames: string[];
+  idempotencyKey: string;
+  clientAttemptAt?: string;
+  groupId?: string | null;
+  attemptNumber?: number;
+}): Promise<{ submittedAt: string; attemptNumber: number; offlineDelivery: boolean; lateSubmission: boolean }> {
+  const { data: auth, error: authError } = await supabase.auth.getUser();
+  if (authError || !auth.user) throw new Error('Sign in again before submitting your work.');
+  const db = await getDatabase();
+  const session = await getLocalSession();
+  if (!session || session.id !== auth.user.id) throw new Error('Your local and server accounts do not match.');
+  await assertStudentUnitAccess(db, payload.unitId);
+  const { data: existing, error: existingError } = await supabase
+    .from('class_unit_submissions').select('id, submitted_at, attempt_number, offline_delivery')
+    .eq('idempotency_key', payload.idempotencyKey).maybeSingle();
+  if (existingError) throw existingError;
+  const files: Array<{ name: string; path: string; size: number }> = [];
+  for (const [index, file] of (existing ? [] : payload.files).entries()) {
+    if (!file.uri) throw new Error(`The file “${file.name}” is not available on this device.`);
+    const response = await fetch(file.uri);
+    if (!response.ok) throw new Error(`Could not read “${file.name}” for upload.`);
+    const bytes = await response.arrayBuffer();
+    if (!bytes.byteLength || bytes.byteLength > 20 * 1024 * 1024) {
+      throw new Error(`“${file.name}” is empty or exceeds the 20 MB limit.`);
+    }
+    const path = `${payload.unitId}/${auth.user.id}/${payload.submissionId}/${index}-${safeFileName(file.name)}`;
+    const { error } = await supabase.storage.from('assignment-submissions').upload(path, bytes, {
+      upsert: true,
+      contentType: 'application/octet-stream',
+    });
+    if (error) throw error;
+    files.push({ name: file.name, path, size: bytes.byteLength });
+  }
+  if (existing) return {
+    submittedAt: existing.submitted_at,
+    attemptNumber: existing.attempt_number,
+    offlineDelivery: existing.offline_delivery,
+    lateSubmission: existing.late_submission,
+  };
+  const { data, error } = await supabase.rpc('submit_unit_assignment', {
+    p_submission_id: payload.submissionId,
+    p_assignment_id: payload.assignmentId,
+    p_class_unit_id: payload.unitId,
+    p_idempotency_key: payload.idempotencyKey,
+    p_content_note: payload.contentNote,
+    p_files: files,
+    p_client_attempt_at: payload.clientAttemptAt || new Date().toISOString(),
+    p_group_id: payload.groupId || null,
+  });
+  if (error) throw error;
+  if (!data || typeof data !== 'object' || !('submission_id' in data)) {
+    throw new Error('The server did not confirm the submission receipt.');
+  }
+  const receipt = data as { submitted_at?: string; attempt_number?: number; offline_delivery?: boolean; late_submission?: boolean };
+  return {
+    submittedAt: receipt.submitted_at || new Date().toISOString(),
+    attemptNumber: receipt.attempt_number || payload.attemptNumber || 1,
+    offlineDelivery: Boolean(receipt.offline_delivery),
+    lateSubmission: Boolean(receipt.late_submission),
+  };
+}
+
+export async function syncRemoteUnitSubmissions(unitId: string): Promise<void> {
+  if (IS_DEV_TESTING) return;
+  const { data, error } = await supabase.from('class_unit_submissions')
+    .select('*').eq('class_unit_id', unitId).order('submitted_at', { ascending: false });
+  if (error) throw error;
+  const db = await getDatabase();
+  const unit = await db.getFirstAsync<{ code: string; university: string }>(
+    `SELECT u.code, c.university FROM units u JOIN classes c ON c.id = u.class_id WHERE u.id = ?`, unitId,
+  );
+  if (!unit) return;
+  for (const row of data || []) {
+    const files = Array.isArray(row.files) ? row.files as Array<{ name: string; path: string }> : [];
+    await db.runAsync(
+      `INSERT INTO submissions
+       (id, assignment_id, assignment_title, unit_id, university, student_or_group_name,
+        is_group, members_snapshot_json, members_snapshot_user_ids_json, submitter_user_id,
+        submitted_at, content_note, document_name, file_uri, grading_mode, opened_by_lecturer,
+        grade, feedback, released, idempotency_key, sync_status, remote_files_json, attempt_number, group_id, offline_delivery, late_submission)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET submitted_at = excluded.submitted_at,
+        content_note = excluded.content_note, document_name = excluded.document_name,
+        file_uri = excluded.file_uri,
+        grade = excluded.grade, feedback = excluded.feedback, released = excluded.released,
+        sync_status = 'submitted', remote_files_json = excluded.remote_files_json,
+        attempt_number = excluded.attempt_number, group_id = excluded.group_id,
+        offline_delivery = excluded.offline_delivery, late_submission = excluded.late_submission`,
+      row.id, row.assignment_id, row.assignment_title || 'Assignment', unitId, unit.university,
+      row.student_or_group_name, row.group_id ? 1 : 0, JSON.stringify(row.member_names || []),
+      JSON.stringify(row.member_user_ids || []), row.submitter_user_id, row.submitted_at,
+      row.content_note || '', files[0]?.name || null,
+      files[0] ? `submission://${files[0].path}` : null, row.group_id ? 'shared' : 'individual',
+      row.grade || null, row.feedback || null, row.released_at ? 1 : 0,
+      row.idempotency_key, JSON.stringify(files), row.attempt_number || 1, row.group_id || null,
+      row.offline_delivery ? 1 : 0, row.late_submission ? 1 : 0,
+    );
+  }
+}
+
+export async function createSubmissionSignedUrl(path: string): Promise<string> {
+  const { data, error } = await supabase.storage.from('assignment-submissions').createSignedUrl(path, 60);
+  if (error || !data?.signedUrl) throw new Error(error?.message || 'Could not open the submitted document.');
+  return data.signedUrl;
 }
 
 export async function fetchUnitSubmissionsByUniversity(unitId: string): Promise<
@@ -258,6 +439,11 @@ export async function fetchUnitSubmissionsByUniversity(unitId: string): Promise<
 > {
   const db = await getDatabase();
   await assertLecturerUnitAccess(db, unitId);
+  if (!IS_DEV_TESTING) {
+    try { await syncRemoteUnitSubmissions(unitId); } catch (error) {
+      console.warn('Could not refresh shared assignment submissions:', error);
+    }
+  }
   const unit = await db.getFirstAsync<{ code: string; university: string }>(
     `SELECT u.code, u.title, c.university
      FROM units u JOIN classes c ON c.id = u.class_id WHERE u.id = ?`,
@@ -285,9 +471,29 @@ export async function fetchUnitSubmissionsByUniversity(unitId: string): Promise<
   }
 
   const rows = await db.getAllAsync<any>(
-    `SELECT * FROM submissions WHERE unit_id = ? ORDER BY submitted_at DESC`,
+    `SELECT * FROM submissions WHERE unit_id = ? AND sync_status = 'submitted' ORDER BY submitted_at DESC`,
     unitId
   );
+  const gradeHistory = new Map<string, NonNullable<SubmissionRecord['gradeHistory']>>();
+  if (!IS_DEV_TESTING && rows.length) {
+    const { data: events, error: historyError } = await supabase
+      .from('class_unit_grading_events')
+      .select('submission_id, version, grade, feedback, released_at')
+      .in('submission_id', rows.map((row) => row.id))
+      .order('version', { ascending: true });
+    if (!historyError) {
+      for (const event of events || []) {
+        const history = gradeHistory.get(event.submission_id) || [];
+        history.push({
+          version: event.version,
+          grade: event.grade,
+          feedback: event.feedback || '',
+          releasedAt: event.released_at,
+        });
+        gradeHistory.set(event.submission_id, history);
+      }
+    }
+  }
 
   const uniMap: Record<
     string,
@@ -305,6 +511,10 @@ export async function fetchUnitSubmissionsByUniversity(unitId: string): Promise<
       isGroup: !!r.is_group,
       membersSnapshot: JSON.parse(r.members_snapshot_json || '[]'),
       submittedAt: r.submitted_at,
+      attemptNumber: Number(r.attempt_number) || 1,
+      offlineDelivery: !!r.offline_delivery,
+      lateSubmission: !!r.late_submission,
+      gradeHistory: gradeHistory.get(r.id) || [],
       contentNote: r.content_note,
       documentName: r.document_name || undefined,
       fileUri: r.file_uri || undefined,
@@ -365,22 +575,34 @@ export async function gradeAndReleaseSubmission(
   const recipients: string[] = JSON.parse(sub.members_snapshot_user_ids_json || '[]');
   if (recipients.length === 0 && sub.submitter_user_id) recipients.push(sub.submitter_user_id);
   const effectiveGradingMode = sub.is_group ? 'shared' : gradingMode;
-  await db.withTransactionAsync(async () => {
+  if (!IS_DEV_TESTING) {
+    const { data, error } = await supabase.rpc('release_assignment_grade', {
+      p_submission_id: submissionId,
+      p_grade: grade.trim(),
+      p_feedback: feedback.trim(),
+      p_grading_mode: effectiveGradingMode,
+    });
+    if (error) throw error;
+    if (!data || typeof data !== 'object' || !('released_at' in data)) {
+      throw new Error('This submission has not synchronized to the shared system yet. Grade release was not recorded.');
+    }
+  }
+  await withSerializedTransaction(db, async () => {
     await db.runAsync(
       `UPDATE submissions SET grade = ?, feedback = ?, grading_mode = ?, released = 1, opened_by_lecturer = 1 WHERE id = ?`,
       grade, feedback, effectiveGradingMode, submissionId
     );
-    for (const recipient of recipients) {
-      await db.runAsync(
-        `INSERT INTO alerts (id, unit_id, title, body, created_at, read, type, recipient_user_id)
-         VALUES (?, ?, ?, ?, ?, 0, 'assignment', ?)`,
-        Crypto.randomUUID(),
-        sub.unit_id,
-        `Grade released: ${sub.assignment_title}`,
-        `Your result is ${grade}${feedback ? ` · ${feedback}` : ''}`,
-        now,
-        recipient
-      );
+    if (IS_DEV_TESTING) {
+      for (const recipient of recipients) {
+        await db.runAsync(
+          `INSERT INTO alerts (id, unit_id, title, body, created_at, read, type, recipient_user_id)
+           VALUES (?, ?, ?, ?, ?, 0, 'assignment', ?)`,
+          Crypto.randomUUID(), sub.unit_id,
+          `Grade released: ${sub.assignment_title}`,
+          `Your result is ${grade}${feedback ? ` · ${feedback}` : ''}`,
+          now, recipient,
+        );
+      }
     }
   });
 }
@@ -392,10 +614,12 @@ export async function createAssignmentWithAutoGroups(input: {
   type: 'individual' | 'group';
   daysUntilDue?: number;
   dueDate?: string;
+  maxAttempts?: number;
+  lateGraceHours?: number;
   groupSize?: number;
   taskDocNames?: string[];
   taskDocs?: Array<{ name: string; uri?: string }>;
-}): Promise<void> {
+}): Promise<boolean> {
   const { unitId } = input;
   const db = await getDatabase();
   const currentUser = await assertLecturerUnitAccess(db, unitId);
@@ -409,6 +633,14 @@ export async function createAssignmentWithAutoGroups(input: {
       ? new Date(Date.now() + input.daysUntilDue * 86400 * 1000).toISOString()
       : '');
   if (!input.title.trim()) throw new Error('Assignment title is required.');
+  const maxAttempts = input.maxAttempts ?? 1;
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 10) {
+    throw new Error('Allowed attempts must be between one and ten.');
+  }
+  const lateGraceHours = input.lateGraceHours ?? 0;
+  if (!Number.isInteger(lateGraceHours) || lateGraceHours < 0 || lateGraceHours > 168) {
+    throw new Error('Late grace must be between zero and 168 hours.');
+  }
   if (!dueDate || Number.isNaN(new Date(dueDate).getTime())) {
     throw new Error('A valid assignment deadline is required.');
   }
@@ -422,13 +654,15 @@ export async function createAssignmentWithAutoGroups(input: {
   const taskDocs: Array<{ name: string; uri?: string }> =
     input.taskDocs ||
     (input.taskDocNames || []).map((name) => ({ name }));
+  let assignmentPayload: Record<string, unknown> = {};
+  const lateCutoffAt = new Date(new Date(dueDate).getTime() + lateGraceHours * 60 * 60 * 1000).toISOString();
 
-  await db.withTransactionAsync(async () => {
+  await withSerializedTransaction(db, async () => {
     await db.runAsync(
-      `INSERT INTO assignments (id, unit_id, unit_code, title, instructions, task_docs_json, type, due_date, submitted)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      `INSERT INTO assignments (id, unit_id, unit_code, title, instructions, task_docs_json, type, due_date, submitted, max_attempts, late_cutoff_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       assignmentId, unitId, unit.code, input.title.trim(), input.instructions.trim(),
-      JSON.stringify(taskDocs), input.type, dueDate
+      JSON.stringify(taskDocs), input.type, dueDate, maxAttempts, lateCutoffAt
     );
 
     if (input.type === 'group') {
@@ -494,13 +728,39 @@ export async function createAssignmentWithAutoGroups(input: {
         input.title.trim(), now
       );
     }
+    const groupSet = input.type === 'group'
+      ? await db.getFirstAsync<{ groups_json: string }>(
+          `SELECT groups_json FROM unit_group_sets WHERE assignment_id = ?`, assignmentId,
+        )
+      : null;
+    const assignmentGroups = groupSet ? JSON.parse(groupSet.groups_json) : [];
+    assignmentPayload = {
+      id: assignmentId, unit_id: unitId, unit_code: unit.code,
+      title: input.title.trim(), instructions: input.instructions.trim(),
+      task_docs: taskDocs, type: input.type, due_date: dueDate, created_at: now,
+      max_attempts: maxAttempts, groups: assignmentGroups,
+      late_cutoff_at: lateCutoffAt,
+    };
     await enqueueOutbox(db, {
       entityType: 'assignment',
       entityId: assignmentId,
       operation: 'create',
-      payload: { assignmentId, unitId, lecturerUserId: currentUser.id },
+      payload: {
+        assignmentId, unitId, lecturerUserId: currentUser.id,
+        assignment: assignmentPayload,
+      },
     });
   });
+
+  if (!IS_DEV_TESTING) {
+    const { error } = await supabase.rpc('publish_unit_assignment_notification', {
+      p_class_unit_id: unitId,
+      p_assignment_id: assignmentId,
+      p_payload: assignmentPayload,
+    });
+    return !error;
+  }
+  return true;
 }
 
 export async function publishGroupSetWithTasks(
@@ -547,7 +807,7 @@ export async function publishGroupSetWithTasks(
     group.leaderUserId = group.memberUserIds?.[memberIndex];
   }
 
-  await db.withTransactionAsync(async () => {
+  await withSerializedTransaction(db, async () => {
     await db.runAsync(
       `INSERT INTO unit_group_sets (id, unit_id, name, published, groups_json) VALUES (?, ?, ?, 1, ?)`,
       Crypto.randomUUID(), unitId, setName.trim(), JSON.stringify(groups)
@@ -591,7 +851,7 @@ export async function reshuffleGroupSet(groupSetId: string): Promise<void> {
     groups[idx % groups.length].members.push(member.name);
     if (member.userId) groups[idx % groups.length].memberUserIds?.push(member.userId);
   });
-  await db.withTransactionAsync(async () => {
+  await withSerializedTransaction(db, async () => {
     for (const group of groups) {
       const leaderIndex = Math.floor(Math.random() * group.members.length);
       group.leaderName = group.members[leaderIndex];
@@ -747,7 +1007,7 @@ export async function submitGroupWorkspaceWork(
     return { success: false, error: 'This group has no linked student accounts.' };
   }
 
-  await db.withTransactionAsync(async () => {
+  await withSerializedTransaction(db, async () => {
     await db.runAsync(
       `UPDATE group_workspaces_scoped
        SET submitted = 1, submitted_at = ?, submitted_by_user_id = ?, updated_at = ?

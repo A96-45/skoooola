@@ -66,7 +66,7 @@ const Welcome = () => {
 
         {/* Title */}
         <View style={styles.headerContainer}>
-          <Text style={styles.title}>Welcome to Skola</Text>
+          <Text style={styles.title}>Welcome to Skolar</Text>
           <Text style={styles.subtitle}>Smart, simple, student-first.</Text>
         </View>
 

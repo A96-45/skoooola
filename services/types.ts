@@ -24,6 +24,22 @@ export type Assignment = {
   type: 'individual' | 'group';
   dueDate: string;
   submitted: boolean;
+  submissionStatus?: 'pending' | 'submitted' | 'failed';
+  submissionSyncError?: string;
+  attemptsUsed?: number;
+  maxAttempts?: number;
+  lastSubmittedAt?: string;
+  lateCutoffAt?: string;
+  attemptHistory?: Array<{
+    id: string;
+    attemptNumber: number;
+    submittedAt: string;
+    pending: boolean;
+    late: boolean;
+    grade?: string;
+    feedback?: string;
+    files: Array<{ name: string; path?: string; localUri?: string }>;
+  }>;
   submissionNote?: string;
   submittedFiles?: string[];
   grade?: string;
@@ -54,6 +70,11 @@ export type UnitResource = {
   fileName?: string;
   fileSize?: string;
   fileUri?: string;
+  storagePath?: string;
+  mimeType?: string;
+  fileSizeBytes?: number;
+  localUri?: string;
+  cachedAt?: string;
   category: 'Slides' | 'Notes' | 'Past Paper';
   year?: string;
   uploadedAt: string;
@@ -127,6 +148,7 @@ export type ClassUnit = {
 
 export type ClassMember = {
   id: string;
+  serverId?: string;
   name: string;
   regNo: string;
   joinedAt: string;
@@ -197,7 +219,7 @@ export type AlertItem = {
   body: string;
   createdAt: string;
   read: boolean;
-  type: 'lesson_change' | 'assignment' | 'group' | 'announcement' | 'assessment' | 'resource' | 'system';
+  type: 'lesson_change' | 'assignment' | 'group' | 'announcement' | 'assessment' | 'resource' | 'invite' | 'system' | 'submission' | 'grade';
 };
 
 export type Unit = {
@@ -215,6 +237,8 @@ export type LecturerHomeSummary = {
   pendingInvitesCount: number;
   unconfirmedLessons: TodayLesson[];
   todayLessons: TodayLesson[];
+  upcomingLessons: TodayLesson[];
+  upcomingDayLabel: string;
   universityUnitSubmissionCards: {
     id: string;
     university: string;
@@ -306,6 +330,10 @@ export type SubmissionRecord = {
   isGroup: boolean;
   membersSnapshot?: string[];
   submittedAt: string;
+  attemptNumber?: number;
+  offlineDelivery?: boolean;
+  lateSubmission?: boolean;
+  gradeHistory?: Array<{ version: number; grade: string; feedback: string; releasedAt: string }>;
   contentNote: string;
   documentName?: string;
   fileUri?: string;
@@ -314,6 +342,7 @@ export type SubmissionRecord = {
   grade?: string;
   feedback?: string;
   released: boolean;
+  syncStatus?: 'draft' | 'pending' | 'uploading' | 'submitted' | 'failed';
 };
 
 export type GlobalSearchResult = {

@@ -29,9 +29,11 @@ export default function StudentLayout() {
   const currentPath = usePathname();
 
   const handleNavigation = (path: string) => {
-    if (currentPath !== path) {
-      router.push(path as any);
+    if (path === '/student/dashboard') {
+      if (currentPath !== path) router.dismissTo('/student/dashboard');
+      return;
     }
+    if (currentPath !== path) router.navigate(path as any);
   };
 
   return (
@@ -48,6 +50,7 @@ export default function StudentLayout() {
         <Stack.Screen name="units" options={{ animation: 'fade', animationDuration: 200 }} />
         <Stack.Screen name="alerts" options={{ animation: 'fade', animationDuration: 200 }} />
         <Stack.Screen name="profile" options={{ animation: 'fade', animationDuration: 200 }} />
+        <Stack.Screen name="class-rep-activation" options={{ animation: 'fade', animationDuration: 200 }} />
         <Stack.Screen name="planner" options={{ animation: 'fade', animationDuration: 200 }} />
         <Stack.Screen name="unit/[unitId]" options={{ animation: 'fade', animationDuration: 200 }} />
       </Stack>

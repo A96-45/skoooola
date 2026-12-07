@@ -1,10 +1,8 @@
-import { useActiveClass } from '@/context/ActiveClassContext';
 import { useApi } from '@/context/ApiContext';
 import { useAuth } from '@/context/AuthContext';
 import { useAppTheme } from '@/context/ThemeContext';
 import TopRightAlertsButton from '@/components/ui/TopRightAlertsButton';
 import { changeLocalPassword } from '@/services/LocalDatabase';
-import { IS_PRODUCTION } from '@/config/env';
 import type { ClassDetail } from '@/services/apiClient';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -29,7 +27,6 @@ export default function StudentProfilePage() {
   const { user, signOut } = useAuth();
   const api = useApi();
   const router = useRouter();
-  const { setActiveClassId } = useActiveClass();
   const { theme } = useAppTheme();
   const profileStorageKey = `${PROFILE_KEY}:${user?.id || 'guest'}`;
 
@@ -37,14 +34,7 @@ export default function StudentProfilePage() {
   const [handoverCode, setHandoverCode] = useState('');
   const [issuedHandoverCode, setIssuedHandoverCode] = useState('');
   const [editMode, setEditMode] = useState(false);
-  // Class Rep registration in Settings (single-use, blurs once claimed)
-  const [repClaimed, setRepClaimed] = useState(false);
-  const [repDevCode, setRepDevCode] = useState('');
-  const [repCourseName, setRepCourseName] = useState('');
-  const [repUniversity, setRepUniversity] = useState('');
-  const [repYear, setRepYear] = useState('');
-  const [repSemester, setRepSemester] = useState('');
-  const [activatingRep, setActivatingRep] = useState(false);
+  const [handoverClassId, setHandoverClassId] = useState('');
 
   const [profile, setProfile] = useState({
     name: user?.name || '',
@@ -68,7 +58,6 @@ export default function StudentProfilePage() {
 
   const applyProfileData = useCallback(([list, savedProfile]: Awaited<ReturnType<typeof fetchProfileData>>) => {
     setClasses(list);
-    setRepClaimed(list.some((cls) => cls.isRep));
     const accountProfile = {
       name: user?.name || '',
       email: user?.email || '',
@@ -108,52 +97,8 @@ export default function StudentProfilePage() {
   }, [applyProfileData, fetchProfileData]);
 
   const isRepUser = classes.some((c) => c.isRep);
-  const repClass = classes.find((c) => c.isRep);
-
-  const handleRegisterAsRep = async () => {
-    if (repClaimed) return;
-    if (!repDevCode.trim() || !repCourseName.trim() || !repUniversity.trim() || !repSemester.trim() || !repYear) {
-      Alert.alert('Missing Details', 'Enter your activation code, university, programme, year, and semester.');
-      return;
-    }
-
-    setActivatingRep(true);
-    try {
-      const grant = await api.claimRepGrant({
-        devCode: repDevCode,
-        courseName: repCourseName,
-        university: repUniversity,
-        year: repYear,
-        semester: repSemester,
-        repName: profile.name,
-      });
-      if (!grant.success || !grant.classDetail) {
-        Alert.alert('Activation Failed', grant.error || 'Invalid activation code.');
-        return;
-      }
-      setRepClaimed(true);
-      setRepDevCode('');
-      setRepCourseName('');
-      setRepUniversity('');
-      setRepSemester('');
-      setActiveClassId(grant.classDetail.id);
-      await loadData();
-      Alert.alert(
-        'Class Rep Activated',
-        `${grant.classDetail.name} created. Reloading with Class Rep privileges.`,
-        [
-          {
-            text: 'Continue',
-            onPress: () => router.replace('/student/units' as any),
-          },
-        ]
-      );
-    } catch (error) {
-      Alert.alert('Activation Failed', error instanceof Error ? error.message : 'Could not activate Class Rep access.');
-    } finally {
-      setActivatingRep(false);
-    }
-  };
+  const selectedHandoverClass =
+    classes.find((cls) => cls.id === handoverClassId) || classes[0] || null;
 
   const handleSaveProfile = async () => {
     await AsyncStorage.setItem(profileStorageKey, JSON.stringify(profile));
@@ -161,33 +106,34 @@ export default function StudentProfilePage() {
     Alert.alert('Profile Saved', 'Your profile details are updated on this device.');
   };
 
-  const handlePromoteRepClass = async () => {
-    if (!repClass) return;
-    const res = await api.promoteClassYear(repClass.id);
+  const handlePromoteRepClass = async (classId: string) => {
+    const cls = classes.find((item) => item.id === classId);
+    if (!cls) return;
+    const res = await api.promoteClassYear(cls.id);
     if (!res.success) {
       Alert.alert('Notice', res.error || 'Could not promote class year.');
       return;
     }
     await loadData();
-    Alert.alert('Class Promoted', `${repClass.programme} moved to ${res.newYear}.`);
+    Alert.alert('Class Promoted', `${cls.programme} moved to ${res.newYear}.`);
   };
 
   const handleHandover = async () => {
-    if (!repClass || !handoverCode.trim()) return;
-    const res = await api.redeemRepHandoverCode(repClass.id, handoverCode);
+    if (!selectedHandoverClass || !handoverCode.trim()) return;
+    const res = await api.redeemRepHandoverCode(selectedHandoverClass.id, handoverCode);
     if (!res.success) {
       Alert.alert('Handover Failed', res.error || 'Invalid handover code.');
       return;
     }
     setHandoverCode('');
     await loadData();
-    Alert.alert('Rep Authority Transferred', `Handover applied for ${repClass.name}.`);
+    Alert.alert('Rep Authority Transferred', `Handover applied for ${selectedHandoverClass.name}.`);
   };
 
   const handleIssueHandoverCode = async () => {
-    if (!repClass) return;
+    if (!selectedHandoverClass?.isRep) return;
     try {
-      const code = await api.issueRepHandoverCode(repClass.id);
+      const code = await api.issueRepHandoverCode(selectedHandoverClass.id);
       setIssuedHandoverCode(code);
     } catch (error) {
       Alert.alert('Could Not Generate Code', error instanceof Error ? error.message : 'Could not create a handover code.');
@@ -343,7 +289,7 @@ export default function StudentProfilePage() {
               {cls.isRep && (
                 <TouchableOpacity
                   style={[styles.smallAction, { borderColor: theme.accent, marginRight: 12 }]}
-                  onPress={() => handlePromoteRepClass()}
+                  onPress={() => handlePromoteRepClass(cls.id)}
                 >
                   <Text style={{ color: theme.accent, fontSize: 12, fontWeight: '700' }}>Promote</Text>
                 </TouchableOpacity>
@@ -357,116 +303,42 @@ export default function StudentProfilePage() {
           ))}
         </View>
 
-        {IS_PRODUCTION ? (
-          <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
-            <Text style={[styles.sectionTitle, { color: theme.accent }]}>Class Representative Access</Text>
-            <Text style={[styles.helper, { color: theme.subtext }]}>
-              Rep activation requires server authorization, which is not configured in this build.
-            </Text>
-          </View>
-        ) : (
-          <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border, overflow: 'hidden' }]}>
-          <Text style={[styles.sectionTitle, { color: theme.accent }]}>
-            Class Representative Registration
-          </Text>
-          <Text style={[styles.helper, { color: theme.subtext }]}>
-            Activate once with your administrator code to unlock Class Rep privileges.
-          </Text>
-          <TextInput
-            style={[styles.input, { color: theme.text, backgroundColor: theme.surface, borderColor: theme.border }]}
-            placeholder="Activation Code"
-            placeholderTextColor={theme.muted}
-            value={repDevCode}
-            onChangeText={(t) => setRepDevCode(t.toUpperCase())}
-            autoCapitalize="characters"
-            editable={!repClaimed}
-          />
-          <TextInput
-            style={[styles.input, { color: theme.text, backgroundColor: theme.surface, borderColor: theme.border }]}
-            placeholder="Programme / Course Name"
-            placeholderTextColor={theme.muted}
-            value={repCourseName}
-            onChangeText={setRepCourseName}
-            editable={!repClaimed}
-          />
-          <TextInput
-            style={[styles.input, { color: theme.text, backgroundColor: theme.surface, borderColor: theme.border }]}
-            placeholder="University"
-            placeholderTextColor={theme.muted}
-            value={repUniversity}
-            onChangeText={setRepUniversity}
-            editable={!repClaimed}
-          />
-          <TextInput
-            style={[styles.input, { color: theme.text, backgroundColor: theme.surface, borderColor: theme.border }]}
-            placeholder="Semester"
-            placeholderTextColor={theme.muted}
-            value={repSemester}
-            onChangeText={setRepSemester}
-            editable={!repClaimed}
-          />
-          <View style={styles.yearRow}>
-            {['Year 1', 'Year 2', 'Year 3', 'Year 4', 'Year 5'].map((y) => (
-              <TouchableOpacity
-                key={y}
-                disabled={repClaimed}
-                style={[
-                  styles.yearPill,
-                  {
-                    backgroundColor: repYear === y ? theme.accent + '20' : theme.surface,
-                    borderColor: repYear === y ? theme.accent : theme.border,
-                  },
-                ]}
-                onPress={() => setRepYear(y)}
-              >
-                <Text
-                  style={[
-                    styles.yearPillText,
-                    { color: repYear === y ? theme.accent : theme.subtext },
-                  ]}
-                >
-                  {y}
-                </Text>
-              </TouchableOpacity>
-            ))}
-          </View>
-          <TouchableOpacity
-            style={[styles.primaryBtn, { backgroundColor: theme.accent, opacity: activatingRep ? 0.6 : 1 }]}
-            onPress={handleRegisterAsRep}
-            disabled={repClaimed || activatingRep}
-          >
-            <Text style={[styles.primaryBtnText, { color: theme.accentText }]}>
-              {activatingRep ? 'Activating...' : 'Activate Class Rep'}
-            </Text>
-          </TouchableOpacity>
-
-          {repClaimed && (
-            <BlurView intensity={45} tint={theme.isDark ? 'dark' : 'light'} style={styles.blurLockOverlay}>
-              <Ionicons name="lock-closed" size={24} color={theme.accent} />
-              <Text style={[styles.blurLockTitle, { color: theme.text }]}>
-                Class Rep Registration Locked
-              </Text>
-              <Text style={[styles.blurLockSub, { color: theme.subtext }]}>
-                Single-use activation already claimed on this device.
-              </Text>
-            </BlurView>
-          )}
-          </View>
-        )}
-
-        {/* Rep-Only Handover Section */}
-        {!IS_PRODUCTION && isRepUser && repClass && (
+        {classes.length > 0 && (
           <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.accent + '50' }]}>
             <Text style={[styles.sectionTitle, { color: theme.accent }]}>Class Rep Tools</Text>
             <Text style={[styles.helper, { color: theme.subtext }]}>
-              Issue a single-use code for an enrolled student to take over Rep authority.
+              Select a class to issue or redeem a single-use Rep handover code.
             </Text>
-            <TouchableOpacity
-              style={[styles.outlineBtn, { borderColor: theme.accent }]}
-              onPress={handleIssueHandoverCode}
-            >
-              <Text style={[styles.outlineBtnText, { color: theme.accent }]}>Generate Handover Code</Text>
-            </TouchableOpacity>
+            <View style={styles.yearRow}>
+              {classes.map((cls) => (
+                <TouchableOpacity
+                  key={cls.id}
+                  style={[
+                    styles.yearPill,
+                    {
+                      backgroundColor: selectedHandoverClass?.id === cls.id ? theme.accent + '20' : theme.surface,
+                      borderColor: selectedHandoverClass?.id === cls.id ? theme.accent : theme.border,
+                    },
+                  ]}
+                  onPress={() => {
+                    setHandoverClassId(cls.id);
+                    setIssuedHandoverCode('');
+                  }}
+                >
+                  <Text style={[styles.yearPillText, { color: selectedHandoverClass?.id === cls.id ? theme.accent : theme.subtext }]}>
+                    {cls.name}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+            {selectedHandoverClass?.isRep && (
+              <TouchableOpacity
+                style={[styles.outlineBtn, { borderColor: theme.accent }]}
+                onPress={handleIssueHandoverCode}
+              >
+                <Text style={[styles.outlineBtnText, { color: theme.accent }]}>Generate Handover Code</Text>
+              </TouchableOpacity>
+            )}
             {!!issuedHandoverCode && (
               <Text selectable style={[styles.metaLine, { color: theme.text }]}>
                 Share this code with the next Rep: {issuedHandoverCode}
@@ -489,6 +361,13 @@ export default function StudentProfilePage() {
         {/* Account */}
         <View style={[styles.card, { backgroundColor: theme.card, borderColor: theme.border }]}>
           <Text style={[styles.sectionTitle, { color: theme.accent }]}>Account</Text>
+          <TouchableOpacity
+            style={[styles.accountBtn, { backgroundColor: theme.surface }]}
+            onPress={() => router.push('/student/class-rep-activation' as any)}
+          >
+            <Ionicons name="school-outline" size={18} color={theme.accent} />
+            <Text style={[styles.accountBtnText, { color: theme.text }]}>Class Rep access</Text>
+          </TouchableOpacity>
           <TouchableOpacity
             style={[styles.accountBtn, { backgroundColor: theme.surface }]}
             onPress={() => setPwModal(true)}

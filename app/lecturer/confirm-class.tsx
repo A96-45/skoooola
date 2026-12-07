@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Alert,
   ScrollView,
@@ -32,23 +32,46 @@ export default function ConfirmClassScreen() {
   const [reason, setReason] = useState('');
   const [comment, setComment] = useState('');
   const [saving, setSaving] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const loadUnit = useCallback(() => {
+    const request = unitId
+      ? api.fetchLecturerUnitById(unitId)
+      : Promise.reject(new Error('The unit could not be identified.'));
+    return request
+      .then((loadedUnit) => {
+        if (!loadedUnit) throw new Error('This unit is unavailable to your lecturer account.');
+        const loadedLesson =
+          loadedUnit.lessons.find((item) => item.id === lessonId) ||
+          loadedUnit.lessons[0] ||
+          null;
+        if (!loadedLesson) throw new Error('There is no lesson to confirm in this unit.');
+
+        setLoadError(null);
+        setUnit(loadedUnit);
+        setLesson(loadedLesson);
+        if (
+          loadedLesson.status === 'online' ||
+          loadedLesson.status === 'physical' ||
+          loadedLesson.status === 'no_class'
+        ) {
+          setChoice(loadedLesson.status);
+        }
+        setVenue(loadedLesson.venue || '');
+        setMeetingLink(loadedLesson.onlineLink || '');
+      })
+      .catch((error: unknown) => {
+        setUnit(null);
+        setLesson(null);
+        setLoadError(error instanceof Error ? error.message : 'Could not load this lesson.');
+      })
+      .finally(() => setLoading(false));
+  }, [api, lessonId, unitId]);
 
   useEffect(() => {
-    if (!unitId) return;
-    api.fetchLecturerUnitById(unitId).then((u) => {
-      if (!u) return;
-      setUnit(u);
-      const found = u.lessons.find((l) => l.id === lessonId) || u.lessons[0] || null;
-      setLesson(found);
-      if (found) {
-        if (found.status === 'online' || found.status === 'physical' || found.status === 'no_class') {
-          setChoice(found.status);
-        }
-        setVenue(found.venue || '');
-        setMeetingLink(found.onlineLink || '');
-      }
-    });
-  }, [api, lessonId, unitId]);
+    void loadUnit();
+  }, [loadUnit]);
 
   const handlePasteLink = async () => {
     const text = await Clipboard.getStringAsync();
@@ -58,6 +81,7 @@ export default function ConfirmClassScreen() {
   const handleSend = async () => {
     if (!unit || !lesson) return;
     setSaving(true);
+    let saved = false;
     try {
       const nextVenue =
         choice === 'online'
@@ -82,20 +106,41 @@ export default function ConfirmClassScreen() {
         nextVenue,
         note
       );
+      saved = true;
+    } catch (error) {
       Alert.alert(
-        'Confirmation Sent',
-        `${unit.enrolledCount} students in ${unit.code} have been notified.`
+        'Confirmation Failed',
+        error instanceof Error ? error.message : 'Could not update this lesson. Please try again.',
       );
-      router.back();
     } finally {
       setSaving(false);
     }
+    if (saved) {
+      router.dismissTo('/lecturer/dashboard' as any);
+    }
   };
 
-  if (!unit || !lesson) {
+  if (loading || !unit || !lesson) {
     return (
       <SafeAreaView style={styles.loadingContainer}>
-        <LoadingIndicator />
+        {loadError ? (
+          <View style={{ alignItems: 'center', gap: 12, padding: 24 }}>
+            <Text style={{ color: '#fca5a5', textAlign: 'center' }}>{loadError}</Text>
+            <TouchableOpacity
+              onPress={() => {
+                setLoading(true);
+                void loadUnit();
+              }}
+            >
+              <Text style={{ color: '#00ffd0', fontWeight: '700' }}>Try again</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={() => router.dismissTo('/lecturer/dashboard' as any)}>
+              <Text style={{ color: '#9ca3af' }}>Go to Home</Text>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <LoadingIndicator />
+        )}
       </SafeAreaView>
     );
   }
@@ -267,7 +312,7 @@ export default function ConfirmClassScreen() {
           </View>
 
           <Text style={styles.audienceText}>
-            {unit.enrolledCount} students in {unit.code} will be notified.
+            The updated lesson status will be available to students in {unit.code}.
           </Text>
 
           <TouchableOpacity

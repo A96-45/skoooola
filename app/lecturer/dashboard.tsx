@@ -13,6 +13,7 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useApi } from '../../context/ApiContext';
 import { useAuth } from '../../context/AuthContext';
+import { supabase } from '../../services/supabaseClient';
 import { useAppTheme } from '../../context/ThemeContext';
 import GlobalSearchModal from '../../components/GlobalSearchModal';
 import UniversityUnitSubmissionCard from '../../components/lecturer/UniversityUnitSubmissionCard';
@@ -29,9 +30,9 @@ const statusColor: Record<LessonStatus, string> = {
 };
 
 const statusLabel: Record<LessonStatus, string> = {
-  online: 'ONLINE',
-  physical: 'PHYSICAL',
-  no_class: 'NO CLASS',
+  online: 'CONFIRMED · ONLINE',
+  physical: 'CONFIRMED · PHYSICAL',
+  no_class: 'CONFIRMED · NO CLASS',
   not_confirmed: 'NOT CONFIRMED',
 };
 
@@ -44,34 +45,86 @@ const statusIcon: Record<LessonStatus, keyof typeof Ionicons.glyphMap> = {
 
 export default function LecturerDashboard() {
   const api = useApi();
-  const router = useRouter();
   const { user } = useAuth();
+  const router = useRouter();
   const { theme } = useAppTheme();
   const { width: screenWidth } = useWindowDimensions();
   const [data, setData] = useState<LecturerHomeSummary | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [showSearch, setShowSearch] = useState(false);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    const channel = supabase
+      .channel(`lecturer-dashboard-notifications-${user.id}`)
+      .on('postgres_changes', {
+        event: '*', schema: 'public', table: 'user_notifications',
+        filter: `recipient_user_id=eq.${user.id}`,
+      }, () => {
+        void api.fetchLecturerHomeSummary().then(setData).catch((error) => {
+          console.warn('Could not refresh the lecturer dashboard after a notification:', error);
+        });
+      })
+      .subscribe();
+    return () => { void supabase.removeChannel(channel); };
+  }, [api, user?.id]);
+
+  const loadDashboard = useCallback(async (isActive: () => boolean = () => true) => {
+    setLoadError(null);
+    try {
+      const cached = await api.fetchCachedLecturerHomeSummary();
+      if (cached && isActive()) setData(cached);
+    } catch (error) {
+      if (isActive()) {
+        setLoadError(error instanceof Error ? error.message : 'Could not load saved dashboard data.');
+      }
+    }
+
+    try {
+      const summary = await api.fetchLecturerHomeSummary();
+      if (isActive()) {
+        setData(summary);
+        setLoadError(null);
+      }
+    } catch (error) {
+      if (isActive()) {
+        setLoadError(error instanceof Error ? error.message : 'Could not load your dashboard.');
+      }
+    }
+  }, [api]);
 
   useFocusEffect(
     useCallback(() => {
-      api.fetchLecturerHomeSummary().then(setData);
-    }, [api])
+      let active = true;
+      void loadDashboard(() => active);
+      return () => {
+        active = false;
+      };
+    }, [loadDashboard])
   );
 
   useEffect(() => {
     const refreshSubmissions = (alert: AlertItem) => {
       if (alert.type !== 'assignment' && alert.type !== 'group') return;
-      api.fetchLecturerHomeSummary().then(setData).catch((error) => {
-        console.error('Could not refresh lecturer submissions:', error);
-      });
+      void loadDashboard();
     };
     realtime.on('alert', refreshSubmissions);
     return () => realtime.off('alert', refreshSubmissions);
-  }, [api]);
+  }, [loadDashboard]);
 
   if (!data) {
     return (
       <SafeAreaView style={styles.loadingContainer}>
-        <LoadingIndicator />
+        {loadError ? (
+          <View style={{ alignItems: 'center', gap: 12, padding: 24 }}>
+            <Text style={{ color: '#fca5a5', textAlign: 'center' }}>{loadError}</Text>
+            <TouchableOpacity onPress={() => void loadDashboard()}>
+              <Text style={{ color: '#00ffd0', fontWeight: '700' }}>Try again</Text>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <LoadingIndicator />
+        )}
       </SafeAreaView>
     );
   }
@@ -93,9 +146,7 @@ export default function LecturerDashboard() {
         <View style={styles.header}>
           <View style={styles.headerTop}>
             <View style={{ flex: 1 }}>
-              <Text style={[styles.greeting, { color: theme.text }]}>
-                {data.greeting}, {user?.name || 'Lecturer'}
-              </Text>
+              <Text style={[styles.greeting, { color: theme.text }]}>Home</Text>
               <Text style={[styles.date, { color: theme.subtext }]}>{data.date}</Text>
             </View>
             <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -158,6 +209,16 @@ export default function LecturerDashboard() {
             </TouchableOpacity>
           )}
         </View>
+        {loadError && (
+          <TouchableOpacity
+            onPress={() => void loadDashboard()}
+            style={{ paddingHorizontal: 20, paddingBottom: 10 }}
+          >
+            <Text style={{ color: '#fca5a5' }}>
+              Showing saved data. Refresh failed: {loadError} Tap to retry.
+            </Text>
+          </TouchableOpacity>
+        )}
 
         {/* ── Capsule 1: Timetable (Aligned with Accepted Units) ── */}
         <FadeInView delay={60}>
@@ -167,29 +228,33 @@ export default function LecturerDashboard() {
               <View style={[styles.capsuleIconWrap, { backgroundColor: '#00ffd018' }]}>
                 <Ionicons name="calendar-outline" size={18} color="#00ffd0" />
               </View>
-              <Text style={styles.capsuleTitle}>Timetable</Text>
+              <Text style={styles.capsuleTitle}>{data.upcomingDayLabel}</Text>
             </View>
             <View style={styles.capsuleCountPill}>
               <Text style={styles.capsuleCountText}>
-                {data.todayLessons.length} lessons
+                {data.upcomingLessons.length} lessons
               </Text>
             </View>
           </View>
 
-          {data.todayLessons.length === 0 ? (
+          {data.upcomingLessons.length === 0 ? (
             <View style={styles.emptyInner}>
               <Ionicons name="sunny-outline" size={24} color="#9ca3af" />
-              <Text style={styles.emptyText}>No lessons scheduled for today</Text>
+              <Text style={styles.emptyText}>No upcoming lessons scheduled</Text>
             </View>
           ) : (
-            data.todayLessons.map((lesson, idx) => {
+            data.upcomingLessons.map((lesson, idx) => {
               const needsConfirm = lesson.status === 'not_confirmed';
               return (
-                <View
+                <TouchableOpacity
                   key={lesson.id}
+                  activeOpacity={0.75}
+                  onPress={() => router.push(needsConfirm
+                    ? `/lecturer/confirm-class?unitId=${lesson.unitId}&lessonId=${lesson.id}` as any
+                    : `/lecturer/units/${lesson.unitId}?tab=overview` as any)}
                   style={[
                     styles.capsuleItem,
-                    idx < data.todayLessons.length - 1 && styles.capsuleItemDivider,
+                    idx < data.upcomingLessons.length - 1 && styles.capsuleItemDivider,
                   ]}
                 >
                   <View style={styles.lessonTop}>
@@ -227,34 +292,9 @@ export default function LecturerDashboard() {
                       </View>
                     </View>
 
-                    <TouchableOpacity
-                      activeOpacity={0.8}
-                      onPress={() =>
-                        router.push(
-                          `/lecturer/confirm-class?unitId=${lesson.unitId}&lessonId=${lesson.id}` as any
-                        )
-                      }
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 5,
-                        paddingHorizontal: 13,
-                        paddingVertical: 8,
-                        borderRadius: 12,
-                        backgroundColor: needsConfirm ? '#facc15' : '#00ffd0',
-                      }}
-                    >
-                      <Ionicons
-                        name="checkmark-circle"
-                        size={15}
-                        color="#000000"
-                      />
-                      <Text style={{ color: '#000000', fontSize: 12, fontWeight: '700' }}>
-                        Confirm
-                      </Text>
-                    </TouchableOpacity>
+                    <Ionicons name="chevron-forward" size={18} color="#9ca3af" />
                   </View>
-                </View>
+                </TouchableOpacity>
               );
             })
           )}

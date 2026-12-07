@@ -7,7 +7,7 @@ export interface OutboxRecord {
   id: string;
   entity_type: string;
   entity_id: string;
-  operation: 'create' | 'update' | 'delete' | 'submit';
+  operation: 'create' | 'update' | 'delete' | 'submit' | 'release' | 'schedule';
   payload_json: string;
   idempotency_key: string;
   status: OutboxStatus;
@@ -25,7 +25,7 @@ export async function enqueueOutbox(
   input: {
     entityType: string;
     entityId: string;
-    operation: 'create' | 'update' | 'delete' | 'submit';
+    operation: 'create' | 'update' | 'delete' | 'submit' | 'release' | 'schedule';
     payload: unknown;
     idempotencyKey?: string;
     status?: OutboxStatus;
@@ -60,21 +60,22 @@ export async function getPendingOutboxCount(db: SQLite.SQLiteDatabase): Promise<
 
 export async function getOutboxItems(db: SQLite.SQLiteDatabase): Promise<OutboxRecord[]> {
   return db.getAllAsync<OutboxRecord>(
-    `SELECT * FROM sync_outbox ORDER BY created_at DESC`
+    `SELECT * FROM sync_outbox WHERE status IN ('pending', 'failed') ORDER BY created_at DESC`
   );
 }
 
 export async function markOutboxSynced(db: SQLite.SQLiteDatabase, id: string): Promise<void> {
   await db.runAsync(
-    `UPDATE sync_outbox SET status = 'synced', updated_at = ? WHERE id = ?`,
+    `UPDATE sync_outbox SET status = 'synced', last_error = NULL, updated_at = ? WHERE id = ?`,
     new Date().toISOString(),
     id
   );
 }
 
-export async function markOutboxFailed(db: SQLite.SQLiteDatabase, id: string): Promise<void> {
+export async function markOutboxFailed(db: SQLite.SQLiteDatabase, id: string, message?: string): Promise<void> {
   await db.runAsync(
-    `UPDATE sync_outbox SET status = 'failed', retry_count = retry_count + 1, updated_at = ? WHERE id = ?`,
+    `UPDATE sync_outbox SET status = 'failed', last_error = ?, retry_count = retry_count + 1, updated_at = ? WHERE id = ?`,
+    message?.slice(0, 500) || null,
     new Date().toISOString(),
     id
   );

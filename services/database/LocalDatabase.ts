@@ -7,6 +7,13 @@ import { applyMigration004, MIGRATION_004_VERSION } from './migrations/004_accou
 import { applyMigration005, MIGRATION_005_VERSION } from './migrations/005_group_scoped_workspaces';
 import { applyMigration006, MIGRATION_006_VERSION } from './migrations/006_assignment_group_sets';
 import { applyMigration007, MIGRATION_007_VERSION } from './migrations/007_resource_alerts';
+import { applyMigration008, MIGRATION_008_VERSION } from './migrations/008_supabase_auth_identity';
+import { applyMigration009, MIGRATION_009_VERSION } from './migrations/009_server_class_cache';
+import { applyMigration010, MIGRATION_010_VERSION } from './migrations/010_resource_storage_metadata';
+import { applyMigration011, MIGRATION_011_VERSION } from './migrations/011_resource_local_cache';
+import { applyMigration012, MIGRATION_012_VERSION } from './migrations/012_work_alert_categories';
+import { applyMigration013, MIGRATION_013_VERSION } from './migrations/013_submission_sync_status';
+import { applyMigration014, MIGRATION_014_VERSION } from './migrations/014_assignment_attempts';
 import { IS_DEV_TESTING } from '../../config/env';
 
 export type LocalRole = 'student' | 'lecturer';
@@ -24,9 +31,31 @@ export interface LocalUser {
 interface StoredUser extends LocalUser {
   password_hash: string;
   password_salt: string;
+  auth_provider: 'local' | 'supabase';
+  supabase_user_id: string | null;
+}
+
+interface LocalIdentityRow {
+  id: string;
+  email: string;
+  name: string;
+  role: LocalRole;
+  auth_provider: 'local' | 'supabase';
+  supabase_user_id: string | null;
 }
 
 let databasePromise: Promise<SQLite.SQLiteDatabase> | undefined;
+let transactionQueue: Promise<void> = Promise.resolve();
+
+/** Serialize async transactions on Expo SQLite's shared connection. */
+export function withSerializedTransaction(
+  database: SQLite.SQLiteDatabase,
+  operation: () => Promise<void>,
+): Promise<void> {
+  const queuedOperation = transactionQueue.then(() => database.withTransactionAsync(operation));
+  transactionQueue = queuedOperation.then(() => undefined, () => undefined);
+  return queuedOperation;
+}
 
 async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
   await db.execAsync(`
@@ -108,6 +137,53 @@ async function runMigrations(db: SQLite.SQLiteDatabase): Promise<void> {
   if (!seventhMigration) {
     await applyMigration007(db);
   }
+
+  const eighthMigration = await db.getFirstAsync<{ version: number }>(
+    `SELECT version FROM schema_migrations WHERE version = ?`,
+    MIGRATION_008_VERSION
+  );
+  if (!eighthMigration) {
+    await applyMigration008(db);
+    await db.runAsync(
+      `INSERT OR IGNORE INTO schema_migrations (version, name) VALUES (?, ?)`,
+      MIGRATION_008_VERSION,
+      '008_supabase_auth_identity'
+    );
+  }
+
+  const ninthMigration = await db.getFirstAsync<{ version: number }>(
+    `SELECT version FROM schema_migrations WHERE version = ?`,
+    MIGRATION_009_VERSION
+  );
+  if (!ninthMigration) {
+    await applyMigration009(db);
+  }
+
+  const tenthMigration = await db.getFirstAsync<{ version: number }>(
+    `SELECT version FROM schema_migrations WHERE version = ?`,
+    MIGRATION_010_VERSION
+  );
+  if (!tenthMigration) {
+    await applyMigration010(db);
+  }
+
+  const eleventhMigration = await db.getFirstAsync<{ version: number }>(
+    `SELECT version FROM schema_migrations WHERE version = ?`, MIGRATION_011_VERSION
+  );
+  if (!eleventhMigration) await applyMigration011(db);
+
+  const twelfthMigration = await db.getFirstAsync<{ version: number }>(
+    `SELECT version FROM schema_migrations WHERE version = ?`, MIGRATION_012_VERSION
+  );
+  if (!twelfthMigration) await applyMigration012(db);
+  const thirteenthMigration = await db.getFirstAsync<{ version: number }>(
+    `SELECT version FROM schema_migrations WHERE version = ?`, MIGRATION_013_VERSION
+  );
+  if (!thirteenthMigration) await applyMigration013(db);
+  const fourteenthMigration = await db.getFirstAsync<{ version: number }>(
+    'SELECT version FROM schema_migrations WHERE version = ?', MIGRATION_014_VERSION
+  );
+  if (!fourteenthMigration) await applyMigration014(db);
 }
 
 export async function getDatabase(): Promise<SQLite.SQLiteDatabase> {
@@ -188,12 +264,13 @@ export async function signInLocalAccount(
 ): Promise<LocalUser> {
   const database = await getDatabase();
   const row = await database.getFirstAsync<StoredUser>(
-    `SELECT id, email, name, role, password_hash, password_salt
+    `SELECT id, email, name, role, password_hash, password_salt,
+            auth_provider, supabase_user_id
      FROM users WHERE email = ?`,
     emailInput.trim().toLowerCase()
   );
 
-  if (!row || row.role !== role) {
+  if (!row || row.role !== role || row.auth_provider !== 'local') {
     throw new Error(`No ${role} account found with that email. Create an account first.`);
   }
 
@@ -207,6 +284,120 @@ export async function signInLocalAccount(
     row.id
   );
   return asUser(row);
+}
+
+async function findSupabaseLocalIdentity(
+  database: SQLite.SQLiteDatabase,
+  supabaseUserId: string,
+  email: string,
+  role: LocalRole,
+  allowRoleMismatch = false,
+): Promise<LocalIdentityRow | null> {
+  const bySupabaseId = await database.getFirstAsync<LocalIdentityRow>(
+    `SELECT id, email, name, role, auth_provider, supabase_user_id
+     FROM users WHERE supabase_user_id = ?`,
+    supabaseUserId
+  );
+  const byEmail = await database.getFirstAsync<LocalIdentityRow>(
+    `SELECT id, email, name, role, auth_provider, supabase_user_id
+     FROM users WHERE email = ?`,
+    email
+  );
+
+  if (bySupabaseId && byEmail && bySupabaseId.id !== byEmail.id) {
+    throw new Error('This Google account conflicts with an existing local account.');
+  }
+
+  const existing = bySupabaseId ?? byEmail;
+  if (!allowRoleMismatch && existing?.role !== undefined && existing.role !== role) {
+    throw new Error('This local account is already assigned a different role.');
+  }
+  if (existing?.supabase_user_id && existing.supabase_user_id !== supabaseUserId) {
+    throw new Error('This email is already linked to a different Google account.');
+  }
+  return existing;
+}
+
+export async function validateSupabaseLocalAccount(input: {
+  supabaseUserId: string;
+  email: string;
+  role: LocalRole;
+}): Promise<void> {
+  const database = await getDatabase();
+  await findSupabaseLocalIdentity(
+    database,
+    input.supabaseUserId,
+    input.email.trim().toLowerCase(),
+    input.role
+  );
+}
+
+export async function activateSupabaseLocalAccount(input: {
+  supabaseUserId: string;
+  email: string;
+  name: string;
+  role: LocalRole;
+  allowRoleMismatch?: boolean;
+}): Promise<LocalUser> {
+  const database = await getDatabase();
+  const email = input.email.trim().toLowerCase();
+  const name = input.name.trim() || email.split('@')[0];
+  if (!email) throw new Error('Your Google account did not provide an email address.');
+
+  const passwordSalt = Crypto.randomUUID();
+  const passwordHash = await hashPassword(Crypto.randomUUID(), passwordSalt);
+  let localUser: LocalUser | null = null;
+
+  await withSerializedTransaction(database, async () => {
+    const existing = await findSupabaseLocalIdentity(
+      database,
+      input.supabaseUserId,
+      email,
+      input.role,
+      input.allowRoleMismatch ?? false
+    );
+    if (existing) {
+      await database.runAsync(
+        `UPDATE users
+         SET email = ?, name = ?, role = ?, auth_provider = 'supabase', supabase_user_id = ?
+         WHERE id = ?`,
+        email,
+        name,
+        input.role,
+        input.supabaseUserId,
+        existing.id
+      );
+      localUser = { id: existing.id, uid: existing.id, email, name, role: input.role };
+    } else {
+      await database.runAsync(
+        `INSERT INTO users
+         (id, email, name, role, password_hash, password_salt, auth_provider, supabase_user_id)
+         VALUES (?, ?, ?, ?, ?, ?, 'supabase', ?)`,
+        input.supabaseUserId,
+        email,
+        name,
+        input.role,
+        passwordHash,
+        passwordSalt,
+        input.supabaseUserId
+      );
+      localUser = {
+        id: input.supabaseUserId,
+        uid: input.supabaseUserId,
+        email,
+        name,
+        role: input.role,
+      };
+    }
+
+    await database.runAsync(
+      'INSERT OR REPLACE INTO app_session (id, user_id) VALUES (1, ?)',
+      localUser.id
+    );
+  });
+
+  if (!localUser) throw new Error('Could not link the Google account to local storage.');
+  return localUser;
 }
 
 export async function changeLocalPassword(
@@ -238,5 +429,16 @@ export async function changeLocalPassword(
 
 export async function clearLocalSession(): Promise<void> {
   const database = await getDatabase();
+  const activeUser = await database.getFirstAsync<{ user_id: string }>(
+    'SELECT user_id FROM app_session WHERE id = 1'
+  );
+  if (activeUser) {
+    try {
+      const { clearStudentUnitResourceCache } = await import('../UnitResourceCache');
+      await clearStudentUnitResourceCache(activeUser.user_id);
+    } catch {
+      // Session clearing must still succeed if filesystem cleanup is unavailable.
+    }
+  }
   await database.runAsync('DELETE FROM app_session');
 }

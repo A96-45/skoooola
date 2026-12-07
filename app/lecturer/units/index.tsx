@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   ScrollView,
@@ -10,35 +10,68 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useApi } from '../../../context/ApiContext';
 import TopRightAlertsButton from '../../../components/ui/TopRightAlertsButton';
-import { FadeInView } from '../../../components/ui/AnimatedMotion';
 import LoadingIndicator from '../../../components/ui/LoadingIndicator';
 import type { LecturerInvite, LecturerUnitSummary } from '../../../services/apiClient';
 
 export default function LecturerUnitsScreen() {
   const api = useApi();
   const router = useRouter();
+  const { inviteId } = useLocalSearchParams<{ inviteId?: string }>();
+  const promptedInvite = useRef<string | null>(null);
   const [units, setUnits] = useState<LecturerUnitSummary[] | null>(null);
   const [invites, setInvites] = useState<LecturerInvite[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    const [uList, iList] = await Promise.all([
-      api.fetchLecturerUnits(),
-      api.fetchLecturerInvites(),
-    ]);
-    setUnits(uList);
-    setInvites(iList);
+  const load = useCallback(async (isActive: () => boolean = () => true) => {
+    setLoadError(null);
+    try {
+      const cached = await api.fetchCachedLecturerUnits();
+      if (cached && isActive()) setUnits(cached);
+    } catch (error) {
+      if (isActive()) {
+        setLoadError(error instanceof Error ? error.message : 'Could not load saved courses.');
+      }
+    }
+
+    try {
+      const [uList, iList] = await Promise.all([
+        api.fetchLecturerUnits(),
+        api.fetchLecturerInvites(),
+      ]);
+      if (isActive()) {
+        setUnits(uList);
+        setInvites(iList);
+        setLoadError(null);
+      }
+    } catch (error) {
+      if (isActive()) {
+        setLoadError(error instanceof Error ? error.message : 'Could not load your courses.');
+      }
+    }
   }, [api]);
 
   useFocusEffect(
     useCallback(() => {
-      load();
+      let active = true;
+      void load(() => active);
+      return () => {
+        active = false;
+      };
     }, [load])
   );
 
   const handleReviewInvite = (inv: LecturerInvite) => {
+    const respond = async (accept: boolean) => {
+      try {
+        await api.respondToLecturerInvite(inv.id, accept);
+        await load();
+      } catch (error) {
+        Alert.alert('Invitation Update Failed', error instanceof Error ? error.message : 'Please try again when connected.');
+      }
+    };
     Alert.alert(
       `${inv.unitCode} · ${inv.unitTitle}`,
       `Class: ${inv.className}\nUniversity: ${inv.university}\nInvited by: ${inv.invitedBy}\n\nAccepting adds this unit to Your courses and Home timetable.`,
@@ -47,21 +80,23 @@ export default function LecturerUnitsScreen() {
         {
           text: 'Decline',
           style: 'destructive',
-          onPress: async () => {
-            await api.respondToLecturerInvite(inv.id, false);
-            await load();
-          },
+          onPress: () => void respond(false),
         },
         {
           text: 'Accept Unit',
-          onPress: async () => {
-            await api.respondToLecturerInvite(inv.id, true);
-            await load();
-          },
+          onPress: () => void respond(true),
         },
       ]
     );
   };
+
+  useEffect(() => {
+    if (!inviteId || promptedInvite.current === inviteId) return;
+    const invitation = invites.find((item) => item.id === inviteId);
+    if (!invitation) return;
+    promptedInvite.current = inviteId;
+    handleReviewInvite(invitation);
+  }, [invites, inviteId]);
 
   return (
     <SafeAreaView style={styles.container}>
@@ -80,9 +115,28 @@ export default function LecturerUnitsScreen() {
           </View>
           <TopRightAlertsButton role="lecturer" />
         </View>
+        {units && loadError && (
+          <TouchableOpacity
+            onPress={() => void load()}
+            style={{ paddingHorizontal: 20, paddingBottom: 10 }}
+          >
+            <Text style={{ color: '#fca5a5' }}>
+              Showing saved courses. Refresh failed: {loadError} Tap to retry.
+            </Text>
+          </TouchableOpacity>
+        )}
 
         {!units ? (
-          <LoadingIndicator style={{ marginTop: 40 }} />
+          loadError ? (
+            <View style={[styles.courseCard, { alignItems: 'center', gap: 12, marginTop: 40 }]}>
+              <Text style={styles.emptySub}>{loadError}</Text>
+              <TouchableOpacity onPress={() => void load()}>
+                <Text style={{ color: '#00ffd0', fontWeight: '700' }}>Try again</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <LoadingIndicator style={{ marginTop: 40 }} />
+          )
         ) : units.length === 0 && invites.length === 0 ? (
           <View style={styles.courseCard}>
             <Text style={styles.emptyTitle}>No units yet</Text>

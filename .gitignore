@@ -38,3 +38,6 @@ yarn-error.*
 *.tsbuildinfo
 
 app-example
+
+scripts/lecturer_codes.sql
+scripts/lecturer_codes_private.csv

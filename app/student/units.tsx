@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   ScrollView,
@@ -8,7 +8,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { BlurView } from 'expo-blur';
 import { Ionicons } from '@expo/vector-icons';
 import * as Clipboard from 'expo-clipboard';
@@ -24,25 +24,64 @@ import type { ClassDetail } from '../../services/apiClient';
 export default function StudentUnitsScreen() {
   const api = useApi();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { activeClassId, setActiveClassId } = useActiveClass();
   const [classes, setClasses] = useState<ClassDetail[] | null>(null);
   const [joinCode, setJoinCode] = useState('');
   const [joining, setJoining] = useState(false);
+  const [showJoinForm, setShowJoinForm] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const activeClassIdRef = useRef(activeClassId);
 
   // Modals
   const [showManageModal, setShowManageModal] = useState(false);
 
-  const loadClasses = useCallback(async () => {
-    const list = await api.fetchMyClassDetails();
+  useEffect(() => {
+    activeClassIdRef.current = activeClassId;
+  }, [activeClassId]);
+
+  const applyClasses = useCallback((list: ClassDetail[]) => {
     setClasses(list);
-    if (list.length > 0 && (!activeClassId || !list.some((c) => c.id === activeClassId))) {
+    if (
+      list.length > 0 &&
+      (!activeClassIdRef.current || !list.some((c) => c.id === activeClassIdRef.current))
+    ) {
+      activeClassIdRef.current = list[0].id;
       setActiveClassId(list[0].id);
     }
-  }, [activeClassId, api, setActiveClassId]);
+  }, [setActiveClassId]);
+
+  const loadClasses = useCallback(async (isActive: () => boolean = () => true) => {
+    setLoadError(null);
+    try {
+      const cached = await api.fetchCachedMyClassDetails();
+      if (cached && isActive()) applyClasses(cached);
+    } catch (error) {
+      if (isActive()) {
+        setLoadError(error instanceof Error ? error.message : 'Could not load saved classes.');
+      }
+    }
+
+    try {
+      const latest = await api.fetchMyClassDetails();
+      if (isActive()) {
+        applyClasses(latest);
+        setLoadError(null);
+      }
+    } catch (error) {
+      if (isActive()) {
+        setLoadError(error instanceof Error ? error.message : 'Could not refresh your classes.');
+      }
+    }
+  }, [api, applyClasses]);
 
   useFocusEffect(
     useCallback(() => {
-      loadClasses();
+      let active = true;
+      void loadClasses(() => active);
+      return () => {
+        active = false;
+      };
     }, [loadClasses])
   );
 
@@ -68,6 +107,7 @@ export default function StudentUnitsScreen() {
       setJoinCode('');
       await loadClasses();
       setActiveClassId(res.classDetail.id);
+      setShowJoinForm(false);
       Alert.alert(
         'Joined Class',
         `You are now enrolled in ${res.classDetail.name} and its ${res.classDetail.units.length} active unit(s).`
@@ -89,14 +129,13 @@ export default function StudentUnitsScreen() {
         <View style={styles.headerRow}>
           <View style={{ flex: 1 }}>
             <Text style={styles.headerTitle}>Units</Text>
-            <Text style={styles.headerSub}>
-              Enter a class code to access all units in that class
-            </Text>
+            <Text style={styles.headerSub}>Your units</Text>
           </View>
           <TopRightAlertsButton role="student" />
         </View>
 
         {/* ── Join Class Capsule ── */}
+        {classes && (classes.length === 0 || showJoinForm) ? (
         <View style={styles.joinCapsule}>
           <View style={styles.joinInputWrap}>
             <TextInput
@@ -112,6 +151,11 @@ export default function StudentUnitsScreen() {
             <TouchableOpacity onPress={handlePaste} style={styles.pasteBtn}>
               <Ionicons name="clipboard-outline" size={16} color="#9ca3af" />
             </TouchableOpacity>
+            {classes.length > 0 && (
+              <TouchableOpacity onPress={() => setShowJoinForm(false)} style={styles.pasteBtn} accessibilityLabel="Close join form">
+                <Ionicons name="close" size={17} color="#9ca3af" />
+              </TouchableOpacity>
+            )}
           </View>
           <TouchableOpacity
             style={[styles.joinBtn, (!joinCode.trim() || joining) && { opacity: 0.5 }]}
@@ -121,9 +165,10 @@ export default function StudentUnitsScreen() {
             <Text style={styles.joinBtnText}>{joining ? '...' : 'Join'}</Text>
           </TouchableOpacity>
         </View>
+        ) : null}
 
         {/* ── Class Titles Horizontal Top Slider (Always visible) ── */}
-        {classes && classes.length > 0 && (
+        {classes && classes.length > 1 && (
           <ScrollView
             horizontal
             showsHorizontalScrollIndicator={false}
@@ -152,8 +197,23 @@ export default function StudentUnitsScreen() {
           </ScrollView>
         )}
 
+        {loadError && classes && (
+          <Text style={{ color: '#fca5a5', marginBottom: 10 }}>
+            Showing saved information. {loadError}
+          </Text>
+        )}
+
         {!classes ? (
-          <LoadingIndicator style={{ marginTop: 40 }} />
+          loadError ? (
+            <View style={styles.emptyInner}>
+              <Text style={styles.emptySub}>{loadError}</Text>
+              <TouchableOpacity onPress={() => void loadClasses()}>
+                <Text style={{ color: '#00ffd0', fontWeight: '700' }}>Try again</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
+            <LoadingIndicator style={{ marginTop: 40 }} />
+          )
         ) : !activeClass ? (
           <View style={styles.emptyInner}>
             <Ionicons name="school-outline" size={40} color="#9ca3af" />
@@ -165,62 +225,35 @@ export default function StudentUnitsScreen() {
         ) : (
           <>
             {/* ── Class Meta Bar + Manage Class (Rep only) ── */}
-            <View style={styles.classMetaBar}>
-              <View style={{ flex: 1 }}>
-                <Text style={styles.uniLabel}>
-                  {activeClass.university} · {activeClass.year} · {activeClass.semester}
-                </Text>
-                <Text style={styles.classMeta}>
-                  Rep: {activeClass.repName} · {activeClass.memberCount} members · {activeClass.units.length} units
-                </Text>
-              </View>
-              {activeClass.isRep && (
-                <TouchableOpacity
-                  style={styles.manageBtn}
-                  onPress={() => setShowManageModal(true)}
-                >
-                  <Ionicons name="settings-outline" size={14} color="#000" />
-                  <Text style={styles.manageBtnText}>Manage Class</Text>
-                </TouchableOpacity>
-              )}
-            </View>
-
-            {/* ── Registered Units Directly on Page (No outer capsule) ── */}
             {activeClass.units.length === 0 ? (
               <View style={styles.emptyInner}>
                 <Text style={styles.emptySub}>
                   {activeClass.isRep
-                    ? 'Tap Manage Class above to add units, timetable, and invite lecturers.'
-                    : 'No units added to this class yet.'}
+                    ? 'No units have been added yet.'
+                    : 'No units are available in this class yet.'}
                 </Text>
               </View>
             ) : (
               activeClass.units.map((u) => (
                 <TouchableOpacity
                   key={u.id}
-                  style={styles.unitFlatCard}
+                  style={styles.unitCard}
                   activeOpacity={0.75}
                   onPress={() => router.push(`/student/unit/${u.id}` as any)}
                 >
-                  <View style={styles.unitTop}>
-                    <Text style={styles.unitCode}>{u.code}</Text>
-                    {u.myGroupName && (
-                      <View style={styles.groupBadge}>
-                        <Text style={styles.groupBadgeText}>{u.myGroupName}</Text>
-                      </View>
-                    )}
-                  </View>
-                  <Text style={styles.unitTitle}>{u.title}</Text>
-                  <Text style={styles.unitDesc} numberOfLines={2}>
-                    {u.description}
-                  </Text>
+                  <Text style={styles.unitCode}>{u.code}</Text>
+                  <Text style={styles.unitTitle} numberOfLines={1}>{u.title}</Text>
                   <View style={styles.unitFooter}>
                     <Text style={styles.unitLecturer}>
-                      {u.lecturers.length > 0
-                        ? `Lecturer: ${u.lecturers.join(', ')}`
+                      {u.lecturers.filter((name) => !name.includes('@')).length > 0
+                        ? u.lecturers.filter((name) => !name.includes('@')).join(', ')
                         : u.inviteStatus === 'pending'
-                        ? `Invite pending (${u.invitedEmail})`
-                        : 'No lecturer assigned'}
+                        ? 'Lecturer invitation pending'
+                        : u.inviteStatus === 'accepted'
+                        ? 'Lecturer name unavailable'
+                        : u.inviteStatus === 'declined'
+                        ? 'Lecturer invitation declined'
+                        : 'Lecturer not assigned'}
                     </Text>
                     <Ionicons name="chevron-forward" size={16} color="#00ffd0" />
                   </View>
@@ -230,8 +263,32 @@ export default function StudentUnitsScreen() {
           </>
         )}
 
+        {!!classes?.length && !showJoinForm && (
+          <TouchableOpacity
+            style={styles.joinClassLink}
+            onPress={() => setShowJoinForm(true)}
+            activeOpacity={0.75}
+          >
+            <Ionicons name="add-circle-outline" size={17} color="#00ffd0" />
+            <Text style={styles.joinClassLinkText}>Join another class</Text>
+          </TouchableOpacity>
+        )}
+
         <View style={{ height: 88 }} />
       </ScrollView>
+
+      {activeClass?.isRep && (
+        <TouchableOpacity
+          style={[styles.manageFloating, { bottom: Math.max(insets.bottom, 12) + 66 }]}
+          onPress={() => setShowManageModal(true)}
+          activeOpacity={0.85}
+          accessibilityRole="button"
+          accessibilityLabel="Manage class"
+        >
+          <Ionicons name="settings-outline" size={16} color="#000000" />
+          <Text style={styles.manageFloatingText}>Manage</Text>
+        </TouchableOpacity>
+      )}
 
       {/* Class Rep Manage Class Modal (only accessible if rep) */}
       <ManageClassModal
@@ -274,6 +331,15 @@ const styles = StyleSheet.create({
     gap: 8,
     marginBottom: 16,
   },
+  joinClassLink: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingVertical: 6,
+    marginBottom: 10,
+  },
+  joinClassLinkText: { color: '#9ca3af', fontSize: 12, fontWeight: '600' },
   joinInputWrap: {
     flex: 1,
     flexDirection: 'row',
@@ -400,7 +466,7 @@ const styles = StyleSheet.create({
   },
   statText: { fontSize: 11, color: '#d1d5db', fontWeight: '500' },
 
-  // Class meta bar & flat unit cards (no outer capsule)
+  // Minimal unit capsules
   classMetaBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -411,10 +477,13 @@ const styles = StyleSheet.create({
     borderBottomColor: '#1f1f26',
     gap: 10,
   },
-  unitFlatCard: {
-    paddingVertical: 14,
-    borderBottomWidth: 1,
-    borderBottomColor: '#1f1f26',
+  unitCard: {
+    backgroundColor: '#090909',
+    borderRadius: 12,
+    padding: 13,
+    marginBottom: 8,
+    borderWidth: 1,
+    borderColor: '#202024',
   },
   // Units
   unitRow: { paddingVertical: 12 },
@@ -431,6 +500,13 @@ const styles = StyleSheet.create({
   unitDesc: { fontSize: 12, color: '#9ca3af', lineHeight: 17, marginBottom: 6 },
   unitFooter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   unitLecturer: { fontSize: 12, color: '#818cf8' },
+  manageFloating: {
+    position: 'absolute', right: 18, bottom: 14, zIndex: 5,
+    flexDirection: 'row', alignItems: 'center', gap: 7,
+    backgroundColor: '#00ffd0', paddingHorizontal: 15, paddingVertical: 12,
+    borderRadius: 999, elevation: 5,
+  },
+  manageFloatingText: { color: '#000000', fontSize: 13, fontWeight: '700' },
 
   // Empty
   emptyInner: { paddingVertical: 20, alignItems: 'center', gap: 6 },
