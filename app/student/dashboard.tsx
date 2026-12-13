@@ -98,6 +98,9 @@ export default function StudentDashboard() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [showSearch, setShowSearch] = useState(false);
   const [unreadAlertCount, setUnreadAlertCount] = useState(0);
+  const [showAllAssignments, setShowAllAssignments] = useState(false);
+  const [showAllAssessments, setShowAllAssessments] = useState(false);
+  const [showAllResults, setShowAllResults] = useState(false);
 
   const refreshUnreadAlertCount = useCallback(async () => {
     try {
@@ -191,6 +194,9 @@ export default function StudentDashboard() {
     return days >= 0 && days <= 7;
   });
   const resultTotal = getResultTotal(data.results);
+  const visibleAssignments = showAllAssignments ? openAssignments : openAssignments.slice(0, 3);
+  const visibleAssessments = showAllAssessments ? data.assessments : data.assessments.slice(0, 3);
+  const visibleResults = showAllResults ? data.results : data.results.slice(0, 3);
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.bg }]}>
@@ -372,14 +378,14 @@ export default function StudentDashboard() {
               <Text style={styles.emptyText}>All caught up!</Text>
             </View>
           ) : (
-            openAssignments.map((a, idx) => {
+            visibleAssignments.map((a, idx) => {
               const color = assignmentTimerColor(a.dueDate);
               return (
                 <TouchableOpacity
                   key={a.id}
                   style={[
                     styles.assignmentRow,
-                    idx < openAssignments.length - 1 && styles.capsuleItemDivider,
+                    idx < visibleAssignments.length - 1 && styles.capsuleItemDivider,
                   ]}
                   activeOpacity={0.75}
                   onPress={() =>
@@ -411,6 +417,13 @@ export default function StudentDashboard() {
             })
           )}
 
+          {openAssignments.length > 3 && (
+            <TouchableOpacity style={styles.showMoreButton} onPress={() => setShowAllAssignments((value) => !value)}>
+              <Text style={styles.showMoreText}>{showAllAssignments ? 'Show fewer' : `See all ${openAssignments.length} assignments`}</Text>
+              <Ionicons name={showAllAssignments ? 'chevron-up' : 'chevron-down'} size={15} color="#a1a1aa" />
+            </TouchableOpacity>
+          )}
+
           {completedCount > 0 && (
             <View style={styles.completedFooter}>
               <Ionicons name="checkmark-circle" size={15} color="#4ade80" />
@@ -437,14 +450,14 @@ export default function StudentDashboard() {
             </View>
           </View>
 
-          {data.assessments.map((a, idx) => {
+          {visibleAssessments.map((a, idx) => {
             const color = assessmentTimerColor(a.date);
             return (
               <TouchableOpacity
                 key={a.id}
                 style={[
                   styles.assessmentRow,
-                  idx < data.assessments.length - 1 && styles.capsuleItemDivider,
+                  idx < visibleAssessments.length - 1 && styles.capsuleItemDivider,
                 ]}
                 activeOpacity={0.75}
                 onPress={() =>
@@ -473,6 +486,12 @@ export default function StudentDashboard() {
               </TouchableOpacity>
             );
           })}
+          {data.assessments.length > 3 && (
+            <TouchableOpacity style={styles.showMoreButton} onPress={() => setShowAllAssessments((value) => !value)}>
+              <Text style={styles.showMoreText}>{showAllAssessments ? 'Show fewer' : `See all ${data.assessments.length} assessments`}</Text>
+              <Ionicons name={showAllAssessments ? 'chevron-up' : 'chevron-down'} size={15} color="#a1a1aa" />
+            </TouchableOpacity>
+          )}
         </View>
 
         {/* ── Capsule 4: Results & Performance ── */}
@@ -515,7 +534,7 @@ export default function StudentDashboard() {
               <Text style={styles.emptyText}>No results have been released to you yet</Text>
             </View>
           ) : (
-            data.results.map((result, idx, arr) => (
+            visibleResults.map((result, idx, arr) => (
                 <TouchableOpacity
                   key={`res-${result.id}`}
                   style={[
@@ -556,6 +575,12 @@ export default function StudentDashboard() {
                 </TouchableOpacity>
               ))
           )}
+          {data.results.length > 3 && (
+            <TouchableOpacity style={styles.showMoreButton} onPress={() => setShowAllResults((value) => !value)}>
+              <Text style={styles.showMoreText}>{showAllResults ? 'Show fewer' : `See all ${data.results.length} results`}</Text>
+              <Ionicons name={showAllResults ? 'chevron-up' : 'chevron-down'} size={15} color="#a1a1aa" />
+            </TouchableOpacity>
+          )}
         </View>
         </FadeInView>
 
@@ -588,7 +613,7 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     justifyContent: 'space-between',
   },
-  greeting: { fontSize: 22, fontWeight: '700', color: '#ffffff' },
+  greeting: { fontSize: 26, fontWeight: '700', color: '#ffffff', letterSpacing: -0.4 },
   date: { fontSize: 13, color: '#9ca3af', marginTop: 2 },
   reminderBanner: {
     flexDirection: 'row',
@@ -626,12 +651,12 @@ const styles = StyleSheet.create({
   alertsDotText: { color: '#fff', fontSize: 10, fontWeight: '700' },
 
   capsule: {
-    backgroundColor: '#0c0c0c',
-    borderRadius: 20,
-    padding: 16,
-    marginBottom: 16,
+    backgroundColor: '#0a0b0b',
+    borderRadius: 22,
+    padding: 18,
+    marginBottom: 14,
     borderWidth: 1,
-    borderColor: '#23232a',
+    borderColor: '#1d2020',
   },
   capsuleHeader: {
     flexDirection: 'row',
@@ -659,6 +684,11 @@ const styles = StyleSheet.create({
   capsuleCountText: { fontSize: 11, fontWeight: '600', color: '#9ca3af' },
   capsuleItem: { paddingVertical: 10 },
   capsuleItemDivider: { borderBottomWidth: 1, borderBottomColor: '#1f1f26' },
+  showMoreButton: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
+    paddingTop: 11, marginTop: 3, borderTopWidth: 1, borderTopColor: '#1b1d1e',
+  },
+  showMoreText: { color: '#a1a1aa', fontSize: 12, fontWeight: '600' },
   emptyInner: { paddingVertical: 18, alignItems: 'center', gap: 6 },
   emptyText: { color: '#9ca3af', fontSize: 13 },
 

@@ -34,6 +34,24 @@ import type {
 
 type UnitTab = 'overview' | 'topics_notes' | 'assignments' | 'groups' | 'assessments';
 
+function getDocumentIcon(name: string): keyof typeof Ionicons.glyphMap {
+  const extension = name.split('.').pop()?.toLowerCase();
+  if (extension === 'pdf') return 'document-text';
+  if (['doc', 'docx', 'rtf'].includes(extension || '')) return 'document';
+  if (['ppt', 'pptx'].includes(extension || '')) return 'easel';
+  if (['xls', 'xlsx', 'csv'].includes(extension || '')) return 'grid';
+  return 'document-attach';
+}
+
+function getDocumentColor(name: string): string {
+  const extension = name.split('.').pop()?.toLowerCase();
+  if (extension === 'pdf') return '#f87171';
+  if (['doc', 'docx', 'rtf'].includes(extension || '')) return '#60a5fa';
+  if (['ppt', 'pptx'].includes(extension || '')) return '#fb923c';
+  if (['xls', 'xlsx', 'csv'].includes(extension || '')) return '#4ade80';
+  return '#00cdb0';
+}
+
 const statusColor: Record<LessonStatus, string> = {
   online: '#60a5fa',
   physical: '#4ade80',
@@ -193,17 +211,16 @@ export default function StudentUnitWorkspace() {
       let localUri = resource.localUri;
       if (!localUri && resource.storagePath && user?.id) {
         const cache = await import('../../../services/UnitResourceCache');
-        await cache.syncStudentUnitResourceDownloads(user.id);
-        localUri = (await cache.getCachedStudentResourceUri(user.id, resource.id)) || undefined;
+        localUri = (await cache.ensureStudentUnitResourceCached(user.id, resource.id)) || undefined;
       }
       if (localUri) {
-        await openExternalDocument(localUri, resource.mimeType);
+        await openExternalDocument(localUri, resource.mimeType, resource.title);
       } else {
         const url = resource.storagePath
           ? await api.createUnitResourceSignedUrl(resource.id)
           : resource.fileUri;
         if (!url) throw new Error('This document is not available in private storage yet.');
-        await openExternalDocument(url, resource.mimeType);
+        await openExternalDocument(url, resource.mimeType, resource.title);
       }
     } catch (error) {
       Alert.alert(
@@ -221,7 +238,7 @@ export default function StudentUnitWorkspace() {
     try {
       if (!document.uri) throw new Error('This assignment has no attached document.');
       if (IS_DEV_TESTING && /^(file|content):\/\//i.test(document.uri)) {
-        await openExternalDocument(document.uri);
+        await openExternalDocument(document.uri, undefined, document.name);
         return;
       }
       const cachedResource = currentUnit.resources.find((resource) => resource.id === document.uri);
@@ -229,24 +246,31 @@ export default function StudentUnitWorkspace() {
         let localUri = cachedResource.localUri;
         if (!localUri) {
           const cache = await import('../../../services/UnitResourceCache');
-          await cache.syncStudentUnitResourceDownloads(user.id);
-          localUri = (await cache.getCachedStudentResourceUri(user.id, cachedResource.id)) || undefined;
+          localUri = (await cache.ensureStudentUnitResourceCached(user.id, cachedResource.id)) || undefined;
         }
         if (localUri) {
-          await openExternalDocument(localUri, cachedResource.mimeType);
+          await openExternalDocument(localUri, cachedResource.mimeType, document.name);
           return;
         }
       }
       if (cachedResource) {
         const url = await api.createUnitResourceSignedUrl(cachedResource.id);
-        await openExternalDocument(url, cachedResource.mimeType);
+        await openExternalDocument(url, cachedResource.mimeType, document.name);
         return;
       }
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(document.uri)) {
         throw new Error('This attachment is not stored as a document yet. Ask the lecturer to upload the file.');
       }
+      if (user?.id) {
+        const cache = await import('../../../services/UnitResourceCache');
+        const localUri = await cache.ensureStudentUnitResourceCached(user.id, document.uri);
+        if (localUri) {
+          await openExternalDocument(localUri, undefined, document.name);
+          return;
+        }
+      }
       const url = await api.createUnitResourceSignedUrl(document.uri);
-      await openExternalDocument(url);
+      await openExternalDocument(url, undefined, document.name);
     } catch (error) {
       Alert.alert('Could Not Open Assignment File', error instanceof Error ? error.message : 'Check your connection and try again.');
     }
@@ -649,7 +673,7 @@ export default function StudentUnitWorkspace() {
                             accessibilityRole="button"
                             accessibilityLabel={`Open lecturer file ${document.name}`}
                           >
-                            <Ionicons name="document-text-outline" size={17} color="#00cdb0" />
+                            <Ionicons name={getDocumentIcon(document.name)} size={19} color={getDocumentColor(document.name)} />
                             <Text style={styles.fileButtonText} numberOfLines={1} ellipsizeMode="middle">
                               {document.name}
                             </Text>

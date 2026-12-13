@@ -1,5 +1,5 @@
 import { Stack, usePathname, useRouter, type Href } from 'expo-router';
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { StyleSheet, View } from 'react-native';
 import FloatingBottomNav, { BottomNavItem } from '../../components/ui/FloatingBottomNav';
 
@@ -27,9 +27,23 @@ const STUDENT_NAV_ITEMS: BottomNavItem[] = [
 export default function StudentLayout() {
   const router = useRouter();
   const currentPath = usePathname();
+  const navigationTarget = useRef(currentPath);
+  const pendingTarget = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (pendingTarget.current && currentPath === pendingTarget.current) {
+      pendingTarget.current = null;
+    } else if (pendingTarget.current) {
+      return;
+    }
+    navigationTarget.current = currentPath;
+  }, [currentPath]);
 
   const handleNavigation = (path: string) => {
-    if (currentPath !== path) router.replace(path as Href);
+    if (navigationTarget.current === path) return;
+    navigationTarget.current = path;
+    pendingTarget.current = path;
+    router.replace(path as Href);
   };
 
   return (
@@ -37,18 +51,17 @@ export default function StudentLayout() {
       <Stack
         screenOptions={{
           headerShown: false,
-          animation: 'fade',
-          animationDuration: 200,
+          animation: 'none',
           contentStyle: { backgroundColor: 'transparent' },
         }}
       >
-        <Stack.Screen name="dashboard" options={{ animation: 'fade', animationDuration: 200 }} />
-        <Stack.Screen name="units" options={{ animation: 'fade', animationDuration: 200 }} />
-        <Stack.Screen name="alerts" options={{ animation: 'fade', animationDuration: 200 }} />
-        <Stack.Screen name="profile" options={{ animation: 'fade', animationDuration: 200 }} />
-        <Stack.Screen name="class-rep-activation" options={{ animation: 'fade', animationDuration: 200 }} />
-        <Stack.Screen name="planner" options={{ animation: 'fade', animationDuration: 200 }} />
-        <Stack.Screen name="unit/[unitId]" options={{ animation: 'fade', animationDuration: 200 }} />
+        <Stack.Screen name="dashboard" />
+        <Stack.Screen name="units" />
+        <Stack.Screen name="alerts" />
+        <Stack.Screen name="profile" />
+        <Stack.Screen name="class-rep-activation" />
+        <Stack.Screen name="planner" />
+        <Stack.Screen name="unit/[unitId]" />
       </Stack>
 
       <FloatingBottomNav

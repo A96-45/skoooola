@@ -22,6 +22,7 @@ if (new URL(supabaseUrl).hostname !== `${expectedProjectRef}.supabase.co`) {
 
 module.exports = {
   ...appJson.expo,
+  plugins: [...(appJson.expo.plugins || []), 'expo-background-task'],
   extra: {
     ...appJson.expo.extra,
     APP_ENV: environment,

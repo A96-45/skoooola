@@ -5,10 +5,20 @@ node_modules/
 
 # Expo
 .expo/
+.expo-export-check/
 dist/
 web-build/
 .qa/
 expo-env.d.ts
+
+# Local and generated project data
+.env
+.env.*
+!.env.example
+.backup/
+.codegraph/
+examples/expo-starter/
+supabase/.temp/
 
 # Native
 .kotlin/
@@ -18,6 +28,7 @@ expo-env.d.ts
 *.p12
 *.key
 *.mobileprovision
+credentials.json
 
 # Metro
 .metro-health-check*

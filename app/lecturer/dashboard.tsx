@@ -52,6 +52,7 @@ export default function LecturerDashboard() {
   const [data, setData] = useState<LecturerHomeSummary | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [showSearch, setShowSearch] = useState(false);
+  const [showAllLessons, setShowAllLessons] = useState(false);
 
   useEffect(() => {
     if (!user?.id) return;
@@ -130,6 +131,7 @@ export default function LecturerDashboard() {
   }
 
   const firstUnconfirmed = data.unconfirmedLessons[0];
+  const visibleLessons = showAllLessons ? data.upcomingLessons : data.upcomingLessons.slice(0, 3);
   const universityCardWidth = Math.min(Math.max(screenWidth * 0.84, 280), 390);
 
   return (
@@ -232,7 +234,7 @@ export default function LecturerDashboard() {
             </View>
             <View style={styles.capsuleCountPill}>
               <Text style={styles.capsuleCountText}>
-                {data.upcomingLessons.length} lessons
+              {data.upcomingLessons.length} lessons
               </Text>
             </View>
           </View>
@@ -243,7 +245,7 @@ export default function LecturerDashboard() {
               <Text style={styles.emptyText}>No upcoming lessons scheduled</Text>
             </View>
           ) : (
-            data.upcomingLessons.map((lesson, idx) => {
+            visibleLessons.map((lesson, idx) => {
               const needsConfirm = lesson.status === 'not_confirmed';
               return (
                 <TouchableOpacity
@@ -254,7 +256,7 @@ export default function LecturerDashboard() {
                     : `/lecturer/units/${lesson.unitId}?tab=overview` as any)}
                   style={[
                     styles.capsuleItem,
-                    idx < data.upcomingLessons.length - 1 && styles.capsuleItemDivider,
+                    idx < visibleLessons.length - 1 && styles.capsuleItemDivider,
                   ]}
                 >
                   <View style={styles.lessonTop}>
@@ -297,6 +299,12 @@ export default function LecturerDashboard() {
                 </TouchableOpacity>
               );
             })
+          )}
+          {data.upcomingLessons.length > 3 && (
+            <TouchableOpacity style={styles.showMoreButton} onPress={() => setShowAllLessons((value) => !value)}>
+              <Text style={styles.showMoreText}>{showAllLessons ? 'Show fewer' : `See all ${data.upcomingLessons.length} lessons`}</Text>
+              <Ionicons name={showAllLessons ? 'chevron-up' : 'chevron-down'} size={15} color="#a1a1aa" />
+            </TouchableOpacity>
           )}
         </View>
 
@@ -366,7 +374,7 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     justifyContent: 'space-between',
   },
-  greeting: { fontSize: 22, fontWeight: '700', color: '#ffffff' },
+  greeting: { fontSize: 26, fontWeight: '700', color: '#ffffff', letterSpacing: -0.4 },
   date: { fontSize: 13, color: '#9ca3af', marginTop: 2 },
   alertsBadge: {
     position: 'relative',
@@ -415,12 +423,12 @@ const styles = StyleSheet.create({
   confirmReminderText: { flex: 1, fontSize: 12, color: '#fef08a', fontWeight: '500' },
 
   capsule: {
-    backgroundColor: '#0c0c0c',
-    borderRadius: 20,
-    padding: 16,
-    marginBottom: 16,
+    backgroundColor: '#0a0b0b',
+    borderRadius: 22,
+    padding: 18,
+    marginBottom: 14,
     borderWidth: 1,
-    borderColor: '#23232a',
+    borderColor: '#1d2020',
   },
   capsuleHeader: {
     flexDirection: 'row',
@@ -448,6 +456,11 @@ const styles = StyleSheet.create({
   capsuleCountText: { fontSize: 11, fontWeight: '600', color: '#9ca3af' },
   capsuleItem: { paddingVertical: 10 },
   capsuleItemDivider: { borderBottomWidth: 1, borderBottomColor: '#1f1f26' },
+  showMoreButton: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
+    paddingTop: 11, marginTop: 3, borderTopWidth: 1, borderTopColor: '#1b1d1e',
+  },
+  showMoreText: { color: '#a1a1aa', fontSize: 12, fontWeight: '600' },
   emptyInner: { paddingVertical: 18, alignItems: 'center', gap: 6 },
   emptyText: { color: '#9ca3af', fontSize: 13 },
 

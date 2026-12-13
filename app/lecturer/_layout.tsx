@@ -34,8 +34,7 @@ export default function LecturerLayout() {
       <Stack
         screenOptions={{
           headerShown: false,
-          animation: 'fade',
-          animationDuration: 200,
+          animation: 'none',
           contentStyle: { backgroundColor: 'transparent' },
         }}
       >

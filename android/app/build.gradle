@@ -3,6 +3,10 @@ apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "com.facebook.react"
 
 def projectRoot = rootDir.getAbsoluteFile().getParentFile().getAbsolutePath()
+def localEasCredentialsFile = new File(projectRoot, "credentials.json")
+def localEasAndroidKeystore = localEasCredentialsFile.exists()
+    ? new groovy.json.JsonSlurper().parse(localEasCredentialsFile)?.android?.keystore
+    : null
 
 /**
  * This is the configuration block to customize your React Native Android app.
@@ -92,7 +96,8 @@ android {
         applicationId 'com.skoooola.app'
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
+        // EAS last advanced the production Android version code from 19 to 20.
+        versionCode 20
         versionName "1.0.0"
 
         buildConfigField "String", "REACT_NATIVE_RELEASE_LEVEL", "\"${findProperty('reactNativeReleaseLevel') ?: 'stable'}\""
@@ -104,15 +109,23 @@ android {
             keyAlias 'androiddebugkey'
             keyPassword 'android'
         }
+        release {
+            if (localEasAndroidKeystore?.keystorePath) {
+                storeFile new File(projectRoot, localEasAndroidKeystore.keystorePath)
+                storePassword localEasAndroidKeystore.keystorePassword
+                keyAlias localEasAndroidKeystore.keyAlias
+                keyPassword localEasAndroidKeystore.keyPassword
+            } else {
+                initWith signingConfigs.debug
+            }
+        }
     }
     buildTypes {
         debug {
             signingConfig signingConfigs.debug
         }
         release {
-            // Caution! In production, you need to generate your own keystore file.
-            // see https://reactnative.dev/docs/signed-apk-android.
-            signingConfig signingConfigs.debug
+            signingConfig signingConfigs.release
             def enableShrinkResources = findProperty('android.enableShrinkResourcesInReleaseBuilds') ?: 'false'
             shrinkResources enableShrinkResources.toBoolean()
             minifyEnabled enableMinifyInReleaseBuilds

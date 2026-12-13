@@ -18,6 +18,7 @@ import * as Notifications from 'expo-notifications';
 import * as Network from 'expo-network';
 import { registerPushNotifications } from '../services/PushNotifications';
 import { flushOutboxToSupabase } from '../services/sync/SupabaseSyncService';
+import { registerStudentBackgroundSync, syncStudentData } from '../services/sync/BackgroundSync';
 import StudentNotificationToast from '../components/ui/StudentNotificationToast';
 import '../lib/polyfills';
 
@@ -41,14 +42,23 @@ function RootNavigator() {
   useEffect(() => {
     if (!user?.id) return;
     void registerPushNotifications(user.id).catch(() => undefined);
+    if (role === 'student') {
+      void registerStudentBackgroundSync().catch((error) => {
+        console.warn('Could not schedule student background sync:', error);
+      });
+    }
     const flushWhenReachable = async () => {
       const state = await Network.getNetworkStateAsync().catch(() => null);
       if (state?.isConnected === false || state?.isInternetReachable === false) return;
-      void flushOutboxToSupabase();
+      if (role === 'student') void syncStudentData();
+      else void flushOutboxToSupabase();
     };
     void flushWhenReachable();
     const networkListener = Network.addNetworkStateListener((state) => {
-      if (state.isConnected && state.isInternetReachable !== false) void flushOutboxToSupabase();
+      if (state.isConnected && state.isInternetReachable !== false) {
+        if (role === 'student') void syncStudentData();
+        else void flushOutboxToSupabase();
+      }
     });
     const notificationResponse = (response: Notifications.NotificationResponse) => {
       const data = response.notification.request.content.data as Record<string, unknown>;

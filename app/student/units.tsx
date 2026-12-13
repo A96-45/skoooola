@@ -88,6 +88,20 @@ export default function StudentUnitsScreen() {
   const activeClass =
     classes?.find((c) => c.id === activeClassId) || classes?.[0] || null;
 
+  useEffect(() => {
+    if (!activeClass) return;
+    let active = true;
+    const warmUnitWorkspaces = async () => {
+      for (let offset = 0; offset < activeClass.units.length; offset += 3) {
+        const batch = activeClass.units.slice(offset, offset + 3);
+        await Promise.all(batch.map((unit) => api.fetchCachedStudentUnitWorkspace(unit.id).catch(() => null)));
+        if (!active) return;
+      }
+    };
+    void warmUnitWorkspaces();
+    return () => { active = false; };
+  }, [activeClass?.id, api]);
+
   const handlePaste = async () => {
     const text = await Clipboard.getStringAsync();
     if (text) {
