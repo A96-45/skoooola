@@ -1,6 +1,8 @@
 const appJson = require('./app.json');
 
 const environment = process.env.SKOOLA_ENV ?? 'production';
+const googleServicesFile =
+  process.env.GOOGLE_SERVICES_JSON ?? appJson.expo.android.googleServicesFile;
 
 if (environment !== 'development' && environment !== 'production') {
   throw new Error('SKOOLA_ENV must be either development or production.');
@@ -22,6 +24,10 @@ if (new URL(supabaseUrl).hostname !== `${expectedProjectRef}.supabase.co`) {
 
 module.exports = {
   ...appJson.expo,
+  android: {
+    ...appJson.expo.android,
+    googleServicesFile,
+  },
   plugins: [...(appJson.expo.plugins || []), 'expo-background-task'],
   extra: {
     ...appJson.expo.extra,

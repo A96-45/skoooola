@@ -29,6 +29,8 @@ supabase/.temp/
 *.key
 *.mobileprovision
 credentials.json
+*.keystore
+google-services.json
 
 # Metro
 .metro-health-check*
